@@ -502,19 +502,32 @@ def discover_segments_from_dataset(dataset_dir: Path) -> List[RawStepSegment]:
 
 
 def download_ikea_bench(raw_dir: Path, force_download: bool = False) -> Path:
-    """Download `Ryenhails/ikea-bench` via huggingface_hub.snapshot_download."""
-    marker_exists = (raw_dir / "qa_frames").exists() or (raw_dir / "qa_benchmark.json").exists()
-    if marker_exists and not force_download:
+    """Download `Ryenhails/ikea-bench` via huggingface_hub.snapshot_download.
+
+    Uses a `.download_complete` sentinel so interrupted downloads automatically
+    resume from the last completed file instead of treating partial directories
+    as finished. Restricts patterns to video frames + JSON metadata for speed.
+    """
+    sentinel = raw_dir / ".download_complete"
+    if sentinel.exists() and not force_download:
         return raw_dir
 
+    import os
     from huggingface_hub import snapshot_download
 
+    # Disable multi-thousand-line tqdm progress bars that freeze Colab browser tabs
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     raw_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[data] Downloading {DATASET_REPO_ID} (video frames + metadata) quietly...")
     snapshot_download(
         repo_id=DATASET_REPO_ID,
         repo_type="dataset",
         local_dir=str(raw_dir),
+        allow_patterns=["qa_frames/**", "step_descriptions.json", "qa_benchmark.json"],
+        max_workers=16,
     )
+    sentinel.write_text("ok\n", encoding="utf-8")
+    print(f"[data] Download complete -> {raw_dir}")
     return raw_dir
 
 
