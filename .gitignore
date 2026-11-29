@@ -4,9 +4,9 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
-outputs/
-data/
-results/
+/outputs/
+/data/
+/results/
 *.pt
 *.pth
 *.safetensors

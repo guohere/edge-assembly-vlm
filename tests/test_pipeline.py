@@ -399,9 +399,10 @@ class TestEndToEndDryRunAndNotebook(unittest.TestCase):
             self.assertGreater(Path(m5c["gif_path"]).stat().st_size, 1000)
 
     def test_colab_notebook_structure_is_valid(self) -> None:
-        nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "run_on_colab.ipynb"
-        self.assertTrue(nb_path.exists())
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_dir = Path(__file__).resolve().parents[1] / "notebooks"
+        nb_files = sorted(nb_dir.glob("*.ipynb"))
+        self.assertTrue(nb_files, f"Expected a Colab notebook under {nb_dir}")
+        nb = json.loads(nb_files[0].read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
         self.assertEqual(len(code_cells), 6)
