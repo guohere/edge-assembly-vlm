@@ -1,0 +1,27 @@
+# Core ML & Qwen3-VL Fine-Tuning (Colab Pro L4/A100)
+torch>=2.4.0
+torchvision>=0.19.0
+transformers>=4.57.0
+accelerate>=1.2.0
+peft>=0.14.0
+trl>=0.15.0
+bitsandbytes>=0.45.0
+qwen-vl-utils>=0.0.10
+huggingface_hub>=0.27.0
+datasets>=3.2.0
+
+# Tracking, Vision & Video I/O
+ultralytics>=8.3.0
+opencv-python-headless>=4.10.0
+Pillow>=10.4.0
+imageio>=2.36.0
+
+# Data Science, Evaluation & Plotting
+numpy>=1.26.0
+scikit-learn>=1.5.0
+matplotlib>=3.9.0
+tqdm>=4.66.0
+pyyaml>=6.0.2
+
+# Testing
+pytest>=8.3.0
