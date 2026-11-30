@@ -536,18 +536,37 @@ def run_station_tracking(
             records = records[: max(0, remaining_budget)]
             remaining_budget = max(0, remaining_budget - len(records))
 
+        # Resume support: reuse already-tracked clips whose cropped frames still exist
+        cached_by_id: Dict[str, Dict[str, Any]] = {}
+        if out_jsonl.exists():
+            for line in out_jsonl.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                prev_rec = json.loads(line)
+                if prev_rec.get("tracking_applied") == (not skip_tracking) and all(
+                    Path(p).exists() for p in prev_rec.get("frame_paths", [])
+                ):
+                    cached_by_id[str(prev_rec["clip_id"])] = prev_rec
+
         updated_records: List[Dict[str, Any]] = []
         for rec in records:
             raw_paths = rec.get("raw_frame_paths") or rec["frame_paths"]
-            clip_dir = tracked_frames_root / split_name / rec["clip_id"]
-            roi_paths, tracking_meta, mean_area = crop_and_save_clip_roi(
-                frame_paths=raw_paths,
-                clip_crop_dir=clip_dir,
-                tracker=tracker,
-                skip_tracking=skip_tracking,
-                padding_ratio=padding_ratio,
-                ema_alpha=ema_alpha,
-            )
+            cached = cached_by_id.get(str(rec["clip_id"]))
+            if cached is not None:
+                # Reuse existing ROI crops & boxes (fast!), but refresh labels/messages from prepared_data
+                roi_paths = cached["frame_paths"]
+                tracking_meta = cached.get("tracking_boxes", [])
+                mean_area = float(cached.get("roi_area_ratio", 1.0))
+            else:
+                clip_dir = tracked_frames_root / split_name / rec["clip_id"]
+                roi_paths, tracking_meta, mean_area = crop_and_save_clip_roi(
+                    frame_paths=raw_paths,
+                    clip_crop_dir=clip_dir,
+                    tracker=tracker,
+                    skip_tracking=skip_tracking,
+                    padding_ratio=padding_ratio,
+                    ema_alpha=ema_alpha,
+                )
             all_area_ratios.append(mean_area)
             total_detections += sum(len(m["detections"]) for m in tracking_meta)
 

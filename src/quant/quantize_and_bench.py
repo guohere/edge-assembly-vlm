@@ -111,7 +111,6 @@ def _benchmark_single_variant_gpu(
 
     gc.collect()
     torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
 
     model, processor = load_qwen3_vl_model_and_processor(
         model_name_or_path=model_path,
@@ -122,6 +121,17 @@ def _benchmark_single_variant_gpu(
         padding_side="left",
     )
     model.eval()
+    weight_footprint_gb = (
+        model.get_memory_footprint() / float(1024**3)
+        if hasattr(model, "get_memory_footprint")
+        else 0.0
+    )
+
+    # Reset peak stats AFTER model loading so we measure steady-state inference VRAM
+    # (excluding transient BF16 shard loading spikes during on-the-fly NF4 quantization).
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
 
     # Warm-up runs (excluded from latency metrics)
     n_warmup = min(warmup_clips, len(clips))
@@ -158,6 +168,7 @@ def _benchmark_single_variant_gpu(
         "variant": variant_name,
         "model_source": str(model_path),
         "quantization": quantization,
+        "weight_footprint_gb": round(weight_footprint_gb, 2),
         "peak_vram_gb": round(peak_vram_gb, 2),
         "num_bench_clips": len(latencies_ms),
         "warmup_clips": n_warmup,

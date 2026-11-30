@@ -38,13 +38,9 @@ from src.data.schema import (
 DATASET_REPO_ID = "Ryenhails/ikea-bench"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
-# Deterministic keyword rules mapping IKEA assembly descriptions -> canonical shop-floor actions.
+# Deterministic keyword rules mapping IKEA assembly action descriptions -> canonical shop-floor actions.
+# Ordered from most specific (tools/fasteners/parts) to general structural assembly.
 CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
-    (
-        "insert_wooden_dowel",
-        "subassembly",
-        ("dowel", "peg", "wooden pin", "wood pin", "plug"),
-    ),
     (
         "tighten_cam_lock",
         "fastening",
@@ -64,12 +60,13 @@ CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
             "washer",
             "fasten",
             "tighten",
+            "drill",
         ),
     ),
     (
-        "attach_leg",
+        "insert_wooden_dowel",
         "subassembly",
-        ("leg", "foot", "feet", "caster", "wheel", "base support"),
+        ("dowel", "peg", "wooden pin", "wood pin", "plug", "pin into"),
     ),
     (
         "install_back_panel",
@@ -77,29 +74,34 @@ CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ("back panel", "backboard", "rear panel", "nail", "hammer", "backing"),
     ),
     (
+        "attach_leg",
+        "subassembly",
+        ("leg", "foot", "feet", "caster", "wheel", "vertical post", "posts into", "post into", "base support"),
+    ),
+    (
         "install_shelf_or_slat",
         "final_assembly",
-        ("shelf", "shelves", "slat", "top board", "seat", "tabletop", "bench top", "rack"),
+        ("shelf", "shelves", "slat", "slats", "top board", "seat board", "seat panel", "tabletop", "bench top", "drawer", "rack"),
     ),
     (
         "attach_rail_or_bracket",
         "subassembly",
-        ("rail", "bracket", "bar", "rod", "crossbar", "hinge", "drawer slide", "runner", "tube"),
-    ),
-    (
-        "align_panel",
-        "subassembly",
-        ("panel", "side", "board", "frame", "align", "position", "place", "attach", "connect"),
+        ("rail", "bracket", "crossbar", "cross-bar", "cross bar", "stretcher", "bar", "rod", "hinge", "runner", "brace", "backrest", "armrest", "tube"),
     ),
     (
         "flip_or_reposition_frame",
         "final_assembly",
-        ("flip", "turn over", "upright", "rotate", "stand", "reposition"),
+        ("flip", "turn over", "turn upright", "stand upright", "right-side up", "reposition"),
+    ),
+    (
+        "align_panel",
+        "subassembly",
+        ("panel", "side frame", "side piece", "board", "frame", "align", "position", "place", "attach", "connect", "insert"),
     ),
     (
         "unpack_or_inspect_parts",
         "preparation",
-        ("unpack", "layout", "prepare", "check", "inspect", "hardware", "sort"),
+        ("unpack", "layout", "lay out", "prepare", "check", "inspect", "sort"),
     ),
 )
 
@@ -282,6 +284,31 @@ def sample_uniform_frames(
     return sampled_paths, [round(float(t), 2) for t in grid]
 
 
+def _extract_description_text(desc_obj: Any) -> str:
+    """Normalize a step description string OR structured dict (`{action, tools, fasteners, parts}`)."""
+    if isinstance(desc_obj, str):
+        return desc_obj.strip()
+    if isinstance(desc_obj, dict):
+        action = str(desc_obj.get("action") or "").strip()
+        tools = str(desc_obj.get("tools") or "").strip()
+        fasteners = str(desc_obj.get("fasteners") or "").strip()
+        parts = str(desc_obj.get("parts") or "").strip()
+
+        # Keep concise action as primary text; append positive tool/fastener cues only
+        pieces: List[str] = []
+        if action:
+            pieces.append(action)
+        neg_prefixes = ("none", "no tool", "no fastener", "not shown", "n/a")
+        if tools and not tools.lower().startswith(neg_prefixes):
+            pieces.append(f"Tools: {tools}")
+        if fasteners and not fasteners.lower().startswith(neg_prefixes):
+            pieces.append(f"Fasteners: {fasteners}")
+        if not pieces and parts:
+            pieces.append(parts)
+        return " ".join(pieces).strip()
+    return ""
+
+
 def infer_canonical_step(
     description: str,
     step_num: int,
@@ -290,31 +317,37 @@ def infer_canonical_step(
 ) -> Tuple[str, str, bool, str]:
     """Map raw assembly step description & metadata to structured JSON fields."""
     desc_clean = re.sub(r"\s+", " ", (description or "").strip())
+    # Split off appended Tools:/Fasteners: cues so the summary stays a crisp 1-sentence action
+    action_only = re.split(r"\s+(?:Tools|Fasteners):\s+", desc_clean, maxsplit=1)[0].strip()
     desc_lower = desc_clean.lower()
+    action_lower = action_only.lower()
 
     matched_label: Optional[str] = None
     matched_phase: Optional[str] = None
 
+    def _matches_any(text: str, keywords: Sequence[str]) -> bool:
+        for kw in keywords:
+            if re.search(rf"\b{re.escape(kw)}\b", text):
+                return True
+        return False
+
+    # Pass 1: Match strictly on primary action text first (avoids false hits from background parts)
     for canonical_label, phase, keywords in CANONICAL_STEP_RULES:
-        if any(kw in desc_lower for kw in keywords):
+        if _matches_any(action_lower, keywords):
             matched_label = canonical_label
             matched_phase = phase
             break
 
+    # Pass 2: Fall back to positive tool/fastener cues if action verb was generic
     if matched_label is None:
-        # Deterministic fallback based on step progression so every clip maps cleanly
-        fallback_cycle = (
-            ("unpack_or_inspect_parts", "preparation"),
-            ("align_panel", "subassembly"),
-            ("insert_wooden_dowel", "subassembly"),
-            ("fasten_screw", "fastening"),
-            ("attach_rail_or_bracket", "subassembly"),
-            ("tighten_cam_lock", "fastening"),
-            ("install_shelf_or_slat", "final_assembly"),
-            ("flip_or_reposition_frame", "final_assembly"),
-        )
-        idx = max(0, step_num - 1) % len(fallback_cycle)
-        matched_label, matched_phase = fallback_cycle[idx]
+        for canonical_label, phase, keywords in CANONICAL_STEP_RULES:
+            if _matches_any(desc_lower, keywords):
+                matched_label = canonical_label
+                matched_phase = phase
+                break
+
+    if matched_label is None:
+        matched_label, matched_phase = "align_panel", "subassembly"
 
     step_label = (
         matched_label
@@ -326,8 +359,9 @@ def infer_canonical_step(
     idle_cues = ("no hands", "empty workstation", "idle", "no worker")
     hands_active = not any(cue in desc_lower for cue in idle_cues)
 
-    if desc_clean:
-        summary = desc_clean
+    summary_src = action_only or desc_clean
+    if summary_src:
+        summary = summary_src
         if len(summary) > 180:
             summary = summary[:177].rstrip() + "..."
         if not summary.endswith("."):
@@ -340,7 +374,7 @@ def infer_canonical_step(
 
 
 def load_step_descriptions(dataset_dir: Path) -> Dict[Tuple[str, int], str]:
-    """Load `step_descriptions.json` with resilient parsing across common schemas."""
+    """Load `step_descriptions.json` with resilient parsing across str & nested-dict schemas."""
     desc_file = dataset_dir / "step_descriptions.json"
     if not desc_file.exists():
         return {}
@@ -352,44 +386,42 @@ def load_step_descriptions(dataset_dir: Path) -> Dict[Tuple[str, int], str]:
 
     lookup: Dict[Tuple[str, int], str] = {}
 
-    def _register(product_key: str, step_val: Any, text: Any) -> None:
-        if not isinstance(text, str) or not text.strip():
+    def _register(product_key: str, step_val: Any, text_obj: Any) -> None:
+        text = _extract_description_text(text_obj)
+        if not text:
             return
         step_match = re.search(r"(\d+)", str(step_val))
         if not step_match:
             return
         prod_norm = product_key.strip().lower()
         step_int = int(step_match.group(1))
-        lookup[(prod_norm, step_int)] = text.strip()
+        lookup[(prod_norm, step_int)] = text
 
     if isinstance(raw, dict):
         for key, val in raw.items():
-            # Case A: nested {product: {step_1: "..."}} or {category: {product: {step_1: "..."}}}
             if isinstance(val, dict):
-                if "description" in val or "text" in val:
-                    text = val.get("description") or val.get("text")
+                if "description" in val or "text" in val or "action" in val:
+                    text_obj = val.get("description") or val.get("text") or val
                     parts = [p for p in re.split(r"[/\\:]", str(key)) if p]
                     if len(parts) >= 2:
-                        _register(parts[-2], parts[-1], text)
+                        _register(parts[-2], parts[-1], text_obj)
                     elif "product" in val and ("step_id" in val or "step" in val):
                         _register(
                             str(val["product"]),
                             val.get("step_id", val.get("step")),
-                            text,
+                            text_obj,
                         )
                 else:
                     for sub_k, sub_v in val.items():
                         if isinstance(sub_v, str):
                             _register(str(key), sub_k, sub_v)
                         elif isinstance(sub_v, dict):
-                            for step_k, step_text in sub_v.items():
-                                if isinstance(step_text, str):
+                            if "action" in sub_v or "description" in sub_v:
+                                _register(str(key), sub_k, sub_v.get("description", sub_v))
+                            else:
+                                for step_k, step_text in sub_v.items():
                                     _register(str(sub_k), step_k, step_text)
-                                elif isinstance(step_text, dict):
-                                    text = step_text.get("description") or step_text.get("text")
-                                    _register(str(sub_k), step_k, text)
             elif isinstance(val, str):
-                # Case B: flat {"Bench/tjusig/step_3": "..."} or {"tjusig_step3": "..."}
                 parts = [p for p in re.split(r"[/\\:]", str(key)) if p]
                 if len(parts) >= 2:
                     _register(parts[-2], parts[-1], val)
@@ -403,9 +435,9 @@ def load_step_descriptions(dataset_dir: Path) -> Dict[Tuple[str, int], str]:
                 continue
             product = item.get("product") or item.get("item") or ""
             step_val = item.get("step_id", item.get("step", item.get("step_num")))
-            text = item.get("description") or item.get("text") or item.get("summary")
-            if product and step_val is not None and text:
-                _register(str(product), step_val, text)
+            text_obj = item.get("description") or item.get("text") or item.get("summary")
+            if product and step_val is not None and text_obj is not None:
+                _register(str(product), step_val, text_obj)
 
     return lookup
 

@@ -24,6 +24,8 @@ from PIL import Image, ImageDraw
 from src.data.prepare_assembly_data import (
     build_assembly_dataset,
     generate_synthetic_ikea_dataset,
+    infer_canonical_step,
+    load_step_descriptions,
     parse_timestamp_from_filename,
     sample_uniform_frames,
     split_video_ids,
@@ -183,6 +185,58 @@ class TestMilestone1DataPipeline(unittest.TestCase):
         )
         self.assertFalse(valid_type)
         self.assertIn("boolean", err_type or "")
+
+    def test_load_nested_dict_step_descriptions_like_ikea_bench(self) -> None:
+        sample_entries = [
+            {
+                "product": "applaro",
+                "category": "Bench",
+                "step_id": 0,
+                "description": {
+                    "action": "Attaching a side frame panel to the main slatted bench seat structure.",
+                    "tools": "No tools shown.",
+                    "fasteners": "None explicitly labeled.",
+                },
+            },
+            {
+                "product": "applaro_3",
+                "category": "Bench",
+                "step_id": 0,
+                "description": {
+                    "action": "Inserting 4 vertical posts into pre-drilled holes on the bench base frame.",
+                    "tools": "No tools shown.",
+                    "fasteners": "4x posts labeled.",
+                },
+            },
+            {
+                "product": "stefan",
+                "category": "Chair",
+                "step_id": 2,
+                "description": {
+                    "action": "Fastening screws into the side rail with a hex key.",
+                    "tools": "Allen key.",
+                    "fasteners": "4x metal screws.",
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "step_descriptions.json").write_text(
+                json.dumps(sample_entries), encoding="utf-8"
+            )
+            lookup = load_step_descriptions(root)
+            self.assertIn(("applaro", 0), lookup)
+            self.assertIn(("applaro_3", 0), lookup)
+            self.assertIn(("stefan", 2), lookup)
+
+            lbl0, _, _, sum0 = infer_canonical_step(lookup[("applaro", 0)], 0, "applaro")
+            lbl1, _, _, _ = infer_canonical_step(lookup[("applaro_3", 0)], 0, "applaro_3")
+            lbl2, _, _, _ = infer_canonical_step(lookup[("stefan", 2)], 2, "stefan")
+
+            self.assertEqual(lbl0, "align_panel")
+            self.assertIn("side frame panel", sum0)
+            self.assertEqual(lbl1, "attach_leg")
+            self.assertEqual(lbl2, "fasten_screw")
 
 
 class TestMilestone2TrackingAndCropping(unittest.TestCase):
