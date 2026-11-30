@@ -212,6 +212,7 @@ def _evaluate_variant_gpu(
     max_pixels: int,
     max_new_tokens: int,
     pred_path: Optional[Path] = None,
+    adapter_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Run real Qwen3-VL GPU inference with clip-by-clip crash-resilient resume."""
     import torch
@@ -241,6 +242,7 @@ def _evaluate_variant_gpu(
         max_pixels=max_pixels,
         attn_implementation="sdpa",
         padding_side="left",
+        adapter_path=adapter_path,
     )
     model.eval()
 
@@ -298,13 +300,25 @@ def _evaluate_variant_gpu(
 def plot_confusion_matrices(
     predictions_by_variant: Dict[str, List[Dict[str, Any]]],
     out_path: Path,
+    metrics_by_variant: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> None:
-    """Save side-by-side confusion matrix heatmap comparing Zero-Shot vs Fine-Tuned INT4."""
-    variants_to_plot = [
-        v for v in ("zero_shot_bf16", "finetuned_int4") if v in predictions_by_variant
-    ]
-    if not variants_to_plot:
-        variants_to_plot = list(predictions_by_variant.keys())[:2]
+    """Save multi-panel confusion matrix heatmap across all evaluated model variants.
+
+    Displays variants in logical comparison order (e.g., Zero-Shot BF16 | FT-BF16 |
+    FT-INT8 | Merge-then-NF4 INT4 | QLoRA INT4) so fine-tuning gains and quantization
+    tradeoffs are immediately visible side-by-side.
+    """
+    preferred_order = (
+        "zero_shot_bf16",
+        "finetuned_bf16",
+        "finetuned_int8",
+        "finetuned_int4",
+        "qlora_int4",
+    )
+    variants_to_plot = [v for v in preferred_order if v in predictions_by_variant]
+    for v in predictions_by_variant:
+        if v not in variants_to_plot:
+            variants_to_plot.append(v)
 
     all_gt_labels = sorted(
         {
@@ -313,13 +327,14 @@ def plot_confusion_matrices(
             for rec in recs
         }
     )
-    if not all_gt_labels:
+    if not all_gt_labels or not variants_to_plot:
         return
 
+    n_panels = len(variants_to_plot)
     fig, axes = plt.subplots(
         1,
-        len(variants_to_plot),
-        figsize=(6.8 * len(variants_to_plot), 5.6),
+        n_panels,
+        figsize=(5.6 * n_panels, 5.4),
         squeeze=False,
     )
     short_names = [lbl.replace("_", "\n") for lbl in all_gt_labels]
@@ -335,11 +350,17 @@ def plot_confusion_matrices(
         ]
         cm = confusion_matrix(y_true, y_pred, labels=all_gt_labels)
         im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
-        ax.set_title(f"{variant} Confusion Matrix", fontsize=11, fontweight="bold")
+        m = (metrics_by_variant or {}).get(variant)
+        title = (
+            f"{variant}\n(Acc: {m['accuracy']:.1f}% | F1: {m['macro_f1']:.1f}%)"
+            if m
+            else f"{variant} Confusion Matrix"
+        )
+        ax.set_title(title, fontsize=10.5, fontweight="bold")
         ax.set_xticks(range(len(all_gt_labels)))
         ax.set_yticks(range(len(all_gt_labels)))
-        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=8)
-        ax.set_yticklabels(short_names, fontsize=8)
+        ax.set_xticklabels(short_names, rotation=35, ha="right", fontsize=7.5)
+        ax.set_yticklabels(short_names, fontsize=7.5)
         ax.set_xlabel("Predicted Step")
         ax.set_ylabel("Ground-Truth Step")
 
@@ -439,6 +460,7 @@ def run_evaluation(
     predictions_by_variant: Dict[str, List[Dict[str, Any]]] = {}
     metrics_by_variant: Dict[str, Dict[str, Any]] = {}
     merged_dir = output_dir / "merged_bf16"
+    qlora_adapter_dir = output_dir / "qlora_adapter"
 
     for variant in variants:
         if dry_run:
@@ -449,6 +471,7 @@ def run_evaluation(
                 seed=seed,
             )
         else:
+            adapter_arg: Optional[Path] = None
             if variant == "zero_shot_bf16":
                 model_src: str | Path = base_model_id
                 q_mode = "none"
@@ -461,6 +484,10 @@ def run_evaluation(
             elif variant == "finetuned_int8":
                 model_src = merged_dir
                 q_mode = "int8"
+            elif variant == "qlora_int4":
+                model_src = base_model_id
+                q_mode = "int4"
+                adapter_arg = qlora_adapter_dir
             else:
                 raise ValueError(f"Unknown variant: {variant}")
 
@@ -474,6 +501,7 @@ def run_evaluation(
                 max_pixels=max_pixels,
                 max_new_tokens=max_new_tokens,
                 pred_path=pred_path,
+                adapter_path=adapter_arg,
             )
 
         pred_path = results_dir / f"predictions_{variant}.jsonl"
@@ -494,7 +522,11 @@ def run_evaluation(
 
     md_table = build_benchmark_markdown_table(metrics_by_variant, hardware_metrics=hw_variants)
     (results_dir / "benchmark_table.md").write_text(md_table, encoding="utf-8")
-    plot_confusion_matrices(predictions_by_variant, results_dir / "confusion_matrix.png")
+    plot_confusion_matrices(
+        predictions_by_variant,
+        results_dir / "confusion_matrix.png",
+        metrics_by_variant=metrics_by_variant,
+    )
 
     summary = {
         "dry_run": dry_run,

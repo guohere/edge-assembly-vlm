@@ -57,7 +57,7 @@ Evaluated on **55 held-out test clips** across **14 unseen assembly videos** (7 
 | `finetuned_int4` *(Merge-then-NF4)* | 27.3 | 26.2 | 29.8 | 100.0 | **3.38** | 3459.8 | 0.29 |
 
 - **Fine-Tuning Gain:** Class-balanced LoRA + multimodal projector adaptation lifted Overall Accuracy by **+14.5 pts** (`29.1% → 43.6%`, **3.0× random**), nearly doubled **Macro-F1** (`21.1% → 40.5%`, eliminating majority-class collapse), and boosted **Look-Alike Pair Accuracy** by **+19.1 pts** (`27.7% → 46.8%`) with **100.0% JSON validity**.
-- **Reliability Gate (Selective Prediction):** Abstaining on the lowest-confidence `14.5%` of clips (`8/55` flagged for human review) caught **`7 / 8` genuine misclassifications (`87.5%` error-catch precision)** on `finetuned_int4`.
+- **Reliability Gate Calibration Finding:** On the collapsed `finetuned_int4` (Merge-then-NF4) model, flagging the lowest-confidence `14.5%` (`8/55` clips) caught `7/8` errors (`87.5%` precision vs. `72.7%` base error rate — `1.20×` random lift, `AURC = 0.698`, selective accuracy `27.3% → 27.7%`), showing that naive post-training 4-bit quantization degrades both accuracy *and* log-prob confidence calibration. The pipeline now supports **8-bit (`finetuned_int8`)** and **quantization-aware 4-bit (`qlora_int4`)** training/benchmarking plus base-rate lift reporting on `finetuned_bf16` and `qlora_int4`.
 
 ### 2. Official `Ryenhails/IKEA-Bench` Leaderboard Evaluation (`T1–T4`, `D1–D2`)
 
@@ -72,11 +72,13 @@ Evaluated strictly following the official [`Ryenhails/IKEA-Bench`](https://githu
 
 **Held-Out Test-Video Slice (14 unseen videos, 194 questions, zero leakage; `D2` has no video frames):**
 
-| Model Variant (Zero-Leakage Test Videos) | Params | T1 | T2 | T3 | T4 | D1 | Avg (Video Tasks) |
+| Model Variant (Zero-Leakage Test Videos) | Params | T1 (n=46) | T2 (n=52) | T3 (n=47) | T4 (n=33) | D1 (n=16) | Avg (Video Tasks) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `Qwen3-VL-4B (zero_shot_bf16)` | 4B | 56.5 | 67.3 | 23.4 | 48.5 | 43.8 | 47.9 |
 | `Qwen3-VL-4B (finetuned_bf16)` | 4B | 47.8 | 50.0 | 21.3 | 42.4 | 50.0 | 42.3 |
-| `Qwen3-VL-4B (finetuned_int4)` | 4B-INT4 | 45.7 | 53.8 | 29.8 | 42.4 | **75.0** | **49.3** |
+| `Qwen3-VL-4B (finetuned_int4)` | 4B-INT4 | 45.7 | 53.8 | 29.8 | 42.4 | 75.0 | 49.3 |
+
+*Statistical note: Because the held-out 14-video test slice has small per-task sample counts (especially `D1`, `n=16`, where 95% CI is ±21% — `7/16 = 43.8%` vs. `12/16 = 75.0%`), differences on `D1` reflect small-sample variance rather than a quantization accuracy win over BF16.*
 
 ---
 
@@ -85,19 +87,21 @@ Evaluated strictly following the official [`Ryenhails/IKEA-Bench`](https://githu
 1. **Class Imbalance & Loss Dilution Solved:** Unweighted SFT on 259 imbalanced clips with verbose 45-word summaries initially collapsed to the majority class (`8.7%` Macro-F1). Consolidating to 7 steps, capping summaries to `≤ 12` words, adding class-balanced oversampling on `train`, and adapting `visual.merger` raised Macro-F1 **4.7× (`8.7% → 40.5%`)**.
 2. **Merge-then-NF4 Quantization Pitfall & Edge Tradeoffs:**
    - Steady-state NF4 INT4 reduced peak inference VRAM by **62.2%** (`8.94 GB → 3.38 GB`, fitting on 8 GB edge GPUs / Jetson Orin Nano).
-   - However, applying zero-calibration post-training 4-bit NF4 *after* merging small BF16 LoRA deltas (`ΔW`) degraded fine-tuned 7-class accuracy (`43.6% → 27.3%`), and `bitsandbytes` on-the-fly dequantization increased batch-1 latency (`2.52s → 3.46s`).
-   - **Planned v2 Optimizations:** (a) Train via native **QLoRA** (quantization-aware LoRA directly on 4-bit base weights) or compare **LLM.int8()**, and (b) deploy via **calibration-based AWQ / GPTQ with fused Marlin / TensorRT-LLM / GGUF kernels** for simultaneous VRAM reduction and latency speedup.
-3. **Cross-Depiction Transfer Behavior (Corroborates IKEA-Bench Paper):** Video-only step fine-tuning improved video-grounded tasks (7-class Macro-F1 `21.1% → 40.5%` and held-out `D1` Video Discrimination `43.8% → 50.0%–75.0%`), while diagram-to-video tasks (`T1`/`T2`) did not improve — matching the IKEA-Bench CKA finding that schematic line drawings occupy a disjoint visual subspace requiring paired diagram-video contrastive training.
+   - However, applying zero-calibration post-training 4-bit NF4 *after* merging small BF16 LoRA deltas (`ΔW`) degraded fine-tuned 7-class accuracy (`43.6% → 27.3%`) and flattened selective confidence (`AURC = 0.698`), while `bitsandbytes` on-the-fly dequantization slowed batch-1 decode (`2.52s → 3.46s`).
+   - **Implemented in Code & Next GPU Pass:** Native **4-bit QLoRA training** (`--qlora`, `paged_adamw_8bit`, unmerged BF16 adapter on NF4 base → `qlora_int4`) and **8-bit `LLM.int8()`** (`--include-int8` → `finetuned_int8`) are ready to run in `notebooks/aimetra_vlm_run_on_colab.ipynb`, with **AWQ/Marlin/TensorRT-LLM** fused W4A16 kernels + visual token reduction targeted next for true edge latency speedup.
+3. **Cross-Depiction Transfer Behavior (Corroborates IKEA-Bench Paper):** Video-only step fine-tuning improved video-grounded 7-class Macro-F1 (`21.1% → 40.5%`), while diagram-to-video tasks (`T1`/`T2`) did not improve — matching the IKEA-Bench CKA finding that schematic line drawings occupy a disjoint visual subspace requiring paired diagram-video contrastive training.
 
 ---
 
 ## Visual Artifacts
 
-*(Unzip `edge_assembly_vlm_results.zip` from Colab Cell 6 into `assets/` to render inline on GitHub.)*
+### Live Shop-Floor Demo (ByteTrack Workstation ROI + Step Telemetry + Confidence Gate)
+![Annotated Shop-Floor Assembly Demo](assets/factory_demo.gif)
 
-- `assets/factory_demo.gif` — Side-by-side live ByteTrack ROI overlay + predicted assembly step, confidence meter, and timeline
-- `assets/confusion_matrix.png` — Zero-Shot vs. Fine-Tuned step confusion matrix
-- `assets/risk_coverage.png` — Production selective prediction Risk–Coverage curve
+### Confusion Matrix & Production Risk–Coverage Curve
+![Assembly Step Confusion Matrix](assets/confusion_matrix.png)
+
+![Production Reliability Gate Risk-Coverage Curve](assets/risk_coverage.png)
 
 ---
 

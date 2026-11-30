@@ -431,28 +431,49 @@ class TestEndToEndDryRunAndNotebook(unittest.TestCase):
             self.assertTrue(m2["tracking_applied"])
             self.assertEqual(sum(m2["split_counts"].values()), 12)
 
-            # Milestone 3: Qwen3-VL LoRA trainer dry-run
+            # Milestone 3: Qwen3-VL BF16 LoRA & 4-bit QLoRA trainer dry-runs
             m3 = run_finetuning(output_dir=out_dir, cfg=Qwen3VLLoRAConfig(), dry_run=True)
             self.assertTrue(m3["dry_run"])
             self.assertGreater(m3["total_frames_validated"], 0)
+            m3_qlora = run_finetuning(
+                output_dir=out_dir,
+                cfg=Qwen3VLLoRAConfig(qlora=True),
+                dry_run=True,
+            )
+            self.assertTrue(m3_qlora["qlora"])
+            self.assertIsNone(m3_qlora["merged_bf16_dir"])
 
-            # Milestone 4: Quantization & hardware benchmark dry-run
-            m4 = run_quantize_and_bench(output_dir=out_dir, max_samples=6, dry_run=True)
-            self.assertIn("finetuned_int4", m4["variants"])
+            # Milestone 4: Quantization & hardware benchmark dry-run (BF16, INT8, Merge-NF4, QLoRA-INT4)
+            m4 = run_quantize_and_bench(
+                output_dir=out_dir,
+                max_samples=6,
+                include_int8=True,
+                include_qlora=True,
+                dry_run=True,
+            )
+            for expected_var in ("zero_shot_bf16", "finetuned_bf16", "finetuned_int8", "finetuned_int4", "qlora_int4"):
+                self.assertIn(expected_var, m4["variants"])
             self.assertLess(
-                m4["variants"]["finetuned_int4"]["peak_vram_gb"],
+                m4["variants"]["qlora_int4"]["peak_vram_gb"],
                 m4["variants"]["finetuned_bf16"]["peak_vram_gb"],
             )
 
-            # Milestone 5A: Evaluation + Confusion matrix + Benchmark table
-            m5a = run_evaluation(output_dir=out_dir, max_samples=12, dry_run=True)
+            # Milestone 5A: Evaluation across all 5 variants + 5-panel Confusion Matrix + Benchmark Table
+            m5a = run_evaluation(
+                output_dir=out_dir,
+                max_samples=12,
+                variants=("zero_shot_bf16", "finetuned_bf16", "finetuned_int8", "finetuned_int4", "qlora_int4"),
+                dry_run=True,
+            )
             self.assertTrue(Path(m5a["benchmark_table_path"]).exists())
             self.assertTrue(Path(m5a["confusion_matrix_path"]).exists())
 
-            # Milestone 5B: Production reliability gate + Risk-Coverage plot
-            m5b = run_reliability_gate(output_dir=out_dir, variant="finetuned_int4", dry_run=True)
+            # Milestone 5B: Production reliability gate + base-rate lift metrics + Risk-Coverage plot
+            m5b = run_reliability_gate(output_dir=out_dir, variant="qlora_int4", dry_run=True)
             self.assertTrue(Path(m5b["risk_coverage_plot_path"]).exists())
             self.assertTrue(Path(m5b["gated_predictions_path"]).exists())
+            self.assertIn("base_error_rate_pct", m5b["gate_stats"])
+            self.assertIn("error_catch_lift_over_random", m5b["gate_stats"])
 
             # Milestone 5C: Annotated side-by-side MP4 & GIF demo
             m5c = render_annotated_demo(output_dir=out_dir, max_clips=4, dry_run=True)

@@ -252,6 +252,13 @@ def apply_confidence_gate(
     ) * 100.0
     sel_acc = (accepted_correct / float(accepted_total) * 100.0) if accepted_total > 0 else 0.0
     actual_cov = (accepted_total / float(n_total) * 100.0) if n_total > 0 else 0.0
+    base_error_rate = 100.0 - smoothed_acc
+    flagged_err_prec = (
+        (flagged_errors_caught / float(flagged_total) * 100.0) if flagged_total > 0 else 0.0
+    )
+    lift_over_random = (
+        (flagged_err_prec / base_error_rate) if base_error_rate > 1e-6 else 1.0
+    )
 
     stats = {
         "threshold": round(threshold, 4),
@@ -260,6 +267,9 @@ def apply_confidence_gate(
         "accepted_clips": accepted_total,
         "flagged_clips": flagged_total,
         "flagged_errors_caught": flagged_errors_caught,
+        "base_error_rate_pct": round(base_error_rate, 2),
+        "flagged_error_precision_pct": round(flagged_err_prec, 2),
+        "error_catch_lift_over_random": round(lift_over_random, 2),
         "raw_full_coverage_accuracy_pct": round(raw_acc, 2),
         "smoothed_full_coverage_accuracy_pct": round(smoothed_acc, 2),
         "gated_selective_accuracy_pct": round(sel_acc, 2),
@@ -415,11 +425,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         dry_run=args.dry_run,
     )
     gs = report["gate_stats"]
+    aurc = report["risk_coverage"]["aurc"]
     print("[done] Production reliability gate completed.")
     print(f"  Variant            : {report['variant']}")
-    print(f"  Raw Full Acc       : {gs['raw_full_coverage_accuracy_pct']:.1f}%")
-    print(f"  Gated Selective Acc: {gs['gated_selective_accuracy_pct']:.1f}% @ {gs['actual_coverage_pct']:.1f}% coverage")
-    print(f"  Flagged for Review : {gs['flagged_clips']} clips (caught {gs['flagged_errors_caught']} errors)")
+    print(f"  Raw Full Acc       : {gs['raw_full_coverage_accuracy_pct']:.1f}% (base error rate: {gs['base_error_rate_pct']:.1f}%)")
+    print(
+        f"  Gated Selective Acc: {gs['gated_selective_accuracy_pct']:.1f}% @ "
+        f"{gs['actual_coverage_pct']:.1f}% coverage (gain: {gs['accuracy_gain_pct']:+.1f} pts | AURC={aurc:.3f})"
+    )
+    print(
+        f"  Flagged for Review : {gs['flagged_clips']} clips "
+        f"(caught {gs['flagged_errors_caught']} errors = {gs['flagged_error_precision_pct']:.1f}% precision, "
+        f"{gs['error_catch_lift_over_random']:.2f}x random base rate)"
+    )
     print(f"  Risk-Coverage Plot : {report['risk_coverage_plot_path']}")
 
 

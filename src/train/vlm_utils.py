@@ -103,6 +103,26 @@ def replace_image_paths_with_pil(
     return out
 
 
+def inspect_quantized_layers(model: Any) -> Dict[str, Any]:
+    """Count BF16 Linear vs 4-bit (Linear4bit) vs 8-bit (Linear8bitLt) layers in ViT vs LLM."""
+    counts: Dict[str, Dict[str, int]] = {
+        "visual": {"bf16_linear": 0, "int4_linear": 0, "int8_linear": 0},
+        "language_model": {"bf16_linear": 0, "int4_linear": 0, "int8_linear": 0},
+    }
+    for name, mod in model.named_modules():
+        cls_name = type(mod).__name__
+        if cls_name not in ("Linear", "Linear4bit", "Linear8bitLt"):
+            continue
+        bucket = "visual" if "visual" in name.split(".") else "language_model"
+        if cls_name == "Linear4bit":
+            counts[bucket]["int4_linear"] += 1
+        elif cls_name == "Linear8bitLt":
+            counts[bucket]["int8_linear"] += 1
+        else:
+            counts[bucket]["bf16_linear"] += 1
+    return counts
+
+
 def load_qwen3_vl_model_and_processor(
     model_name_or_path: str | Path = DEFAULT_MODEL_ID,
     quantization: str = "none",
@@ -110,8 +130,9 @@ def load_qwen3_vl_model_and_processor(
     attn_implementation: str = "sdpa",
     use_compile: bool = False,
     padding_side: str = "left",
+    adapter_path: Optional[str | Path] = None,
 ) -> Tuple[Any, Any]:
-    """Load Qwen3-VL in BF16 (default), NF4 INT4, or INT8 with AutoProcessor."""
+    """Load Qwen3-VL in BF16 (default), NF4 INT4, INT8, or QLoRA (NF4 base + BF16 adapter)."""
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig
 
@@ -121,8 +142,9 @@ def load_qwen3_vl_model_and_processor(
         from transformers import AutoModelForImageTextToText as VLMClass
 
     model_str = str(model_name_or_path)
+    processor_src = str(adapter_path) if adapter_path is not None and (Path(adapter_path) / "preprocessor_config.json").exists() else model_str
     processor = AutoProcessor.from_pretrained(
-        model_str,
+        processor_src,
         max_pixels=max_pixels,
     )
     if hasattr(processor, "tokenizer") and processor.tokenizer is not None:
@@ -156,6 +178,15 @@ def load_qwen3_vl_model_and_processor(
         raise ValueError(f"Unsupported quantization mode: {quantization}")
 
     model = VLMClass.from_pretrained(model_str, **kwargs)
+    if adapter_path is not None:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, str(adapter_path))
+
+    if quantization in ("int4", "int8"):
+        layer_stats = inspect_quantized_layers(model)
+        print(f"[quant-check] {quantization} layer breakdown: {layer_stats}")
+
     if use_compile and hasattr(torch, "compile"):
         model = torch.compile(model, mode="reduce-overhead")
     return model, processor

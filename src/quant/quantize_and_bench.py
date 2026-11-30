@@ -105,6 +105,7 @@ def _benchmark_single_variant_gpu(
     max_pixels: int,
     max_new_tokens: int,
     use_compile: bool,
+    adapter_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Load one Qwen3-VL variant on GPU and measure peak VRAM + warm-up-excluded latency."""
     import torch
@@ -119,6 +120,7 @@ def _benchmark_single_variant_gpu(
         attn_implementation="sdpa",
         use_compile=use_compile,
         padding_side="left",
+        adapter_path=adapter_path,
     )
     model.eval()
     weight_footprint_gb = (
@@ -187,14 +189,16 @@ def _benchmark_single_variant_dry_run(
     profile_vram = {
         "zero_shot_bf16": 9.42,
         "finetuned_bf16": 9.45,
-        "finetuned_int8": 5.85,
-        "finetuned_int4": 3.88,
+        "finetuned_int8": 5.35,
+        "finetuned_int4": 3.38,
+        "qlora_int4": 3.52,
     }
     profile_base_ms = {
         "zero_shot_bf16": 685.0,
         "finetuned_bf16": 690.0,
-        "finetuned_int8": 540.0,
+        "finetuned_int8": 610.0,
         "finetuned_int4": 415.0,
+        "qlora_int4": 445.0,
     }
 
     latencies_ms: List[float] = []
@@ -245,6 +249,7 @@ def run_quantize_and_bench(
     max_samples: Optional[int] = 16,
     max_new_tokens: int = 128,
     include_int8: bool = False,
+    include_qlora: bool = False,
     use_compile: bool = False,
     dry_run: bool = False,
 ) -> Dict[str, Any]:
@@ -277,6 +282,9 @@ def run_quantize_and_bench(
         encoding="utf-8",
     )
 
+    qlora_adapter_dir = output_dir / "qlora_adapter"
+    has_qlora = (qlora_adapter_dir / "adapter_config.json").exists()
+
     variant_specs: List[tuple[str, str]] = [
         ("zero_shot_bf16", "none"),
         ("finetuned_bf16", "none"),
@@ -284,6 +292,8 @@ def run_quantize_and_bench(
     ]
     if include_int8:
         variant_specs.insert(2, ("finetuned_int8", "int8"))
+    if include_qlora or has_qlora:
+        variant_specs.append(("qlora_int4", "int4"))
 
     rows: List[Dict[str, Any]] = []
     if dry_run:
@@ -310,9 +320,14 @@ def run_quantize_and_bench(
             max_pixels=max_pixels,
         )
         for variant_name, quant_mode in variant_specs:
-            model_src: str | Path = (
-                base_model_id if variant_name == "zero_shot_bf16" else merged_dir
-            )
+            adapter_arg: Optional[Path] = None
+            if variant_name == "zero_shot_bf16":
+                model_src: str | Path = base_model_id
+            elif variant_name == "qlora_int4":
+                model_src = base_model_id
+                adapter_arg = qlora_adapter_dir
+            else:
+                model_src = merged_dir
             print(f"[quant] Benchmarking {variant_name} ({quant_mode}) on {len(test_clips)} clips...")
             rows.append(
                 _benchmark_single_variant_gpu(
@@ -324,6 +339,7 @@ def run_quantize_and_bench(
                     max_pixels=max_pixels,
                     max_new_tokens=max_new_tokens,
                     use_compile=use_compile and quant_mode == "int4",
+                    adapter_path=adapter_arg,
                 )
             )
 
@@ -364,6 +380,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-samples", type=int, default=16)
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--include-int8", action="store_true")
+    parser.add_argument("--include-qlora", action="store_true")
     parser.add_argument("--use-compile", action="store_true")
     parser.add_argument(
         "--dry-run",
@@ -384,6 +401,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         max_samples=args.max_samples,
         max_new_tokens=args.max_new_tokens,
         include_int8=args.include_int8,
+        include_qlora=args.include_qlora,
         use_compile=args.use_compile,
         dry_run=args.dry_run,
     )

@@ -57,6 +57,7 @@ class Qwen3VLLoRAConfig:
     target_modules: Tuple[str, ...] = LORA_TARGET_MODULES
     freeze_vision_tower: bool = True
     unfreeze_projector: bool = True
+    qlora: bool = False
     bf16: bool = True
     fp16: bool = False
     gradient_checkpointing: bool = True
@@ -242,46 +243,56 @@ def run_finetuning(
                 assert img.size[0] * img.size[1] <= cfg.max_pixels
             total_frames_checked += len(pil_frames)
 
-    checkpoints_dir = output_dir / "checkpoints"
-    lora_dir = output_dir / "lora_adapter"
+    checkpoints_dir = output_dir / ("checkpoints_qlora" if cfg.qlora else "checkpoints")
+    lora_dir = output_dir / ("qlora_adapter" if cfg.qlora else "lora_adapter")
     merged_dir = output_dir / "merged_bf16"
+    summary_file = output_dir / ("training_summary_qlora.json" if cfg.qlora else "training_summary.json")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if dry_run:
         summary = {
             "dry_run": True,
+            "qlora": cfg.qlora,
             "data_dir": resolved_data_dir.resolve().as_posix(),
             "num_train_clips": len(train_records),
             "num_val_clips": len(val_records),
             "total_frames_validated": total_frames_checked,
             "config": asdict(cfg),
             "checkpoints_dir": checkpoints_dir.resolve().as_posix(),
-            "merged_bf16_dir": merged_dir.resolve().as_posix(),
+            "lora_adapter_dir": lora_dir.resolve().as_posix(),
+            "merged_bf16_dir": None if cfg.qlora else merged_dir.resolve().as_posix(),
         }
-        (output_dir / "training_summary.json").write_text(
+        summary_file.write_text(
             json.dumps(summary, indent=2),
             encoding="utf-8",
         )
         return summary
 
     # Full GPU fine-tuning path (Colab Pro L4 / A100)
-    if (merged_dir / "config.json").exists() and resume_from_checkpoint == "auto":
-        print(f"[train] Merged BF16 model already exists at {merged_dir}; skipping re-training.")
-        existing_summary_path = output_dir / "training_summary.json"
-        if existing_summary_path.exists():
-            return json.loads(existing_summary_path.read_text(encoding="utf-8"))
+    already_done = (
+        (lora_dir / "adapter_config.json").exists()
+        if cfg.qlora
+        else (merged_dir / "config.json").exists()
+    )
+    if already_done and resume_from_checkpoint == "auto":
+        target_artifact = lora_dir if cfg.qlora else merged_dir
+        print(f"[train] Trained artifact already exists at {target_artifact}; skipping re-training.")
+        if summary_file.exists():
+            return json.loads(summary_file.read_text(encoding="utf-8"))
         return {
             "dry_run": False,
+            "qlora": cfg.qlora,
             "resumed_completed": True,
             "data_dir": resolved_data_dir.resolve().as_posix(),
             "num_train_clips": len(train_records),
             "num_val_clips": len(val_records),
-            "merged_bf16_dir": merged_dir.resolve().as_posix(),
+            "lora_adapter_dir": lora_dir.resolve().as_posix(),
+            "merged_bf16_dir": None if cfg.qlora else merged_dir.resolve().as_posix(),
             "config": asdict(cfg),
         }
 
     import torch
-    from peft import LoraConfig, get_peft_model
+    from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import Trainer, TrainingArguments
 
     if not torch.cuda.is_available():
@@ -292,11 +303,17 @@ def run_finetuning(
 
     model, processor = load_qwen3_vl_model_and_processor(
         model_name_or_path=cfg.model_id,
-        quantization="none",
+        quantization="int4" if cfg.qlora else "none",
         max_pixels=cfg.max_pixels,
         attn_implementation="sdpa",
         padding_side="right",
     )
+
+    if cfg.qlora:
+        model = prepare_model_for_kbit_training(
+            model,
+            use_gradient_checkpointing=cfg.gradient_checkpointing,
+        )
 
     frozen_vit_params = 0
     projector_params = 0
@@ -307,7 +324,7 @@ def run_finetuning(
         )
 
     model.config.use_cache = False
-    if cfg.gradient_checkpointing:
+    if cfg.gradient_checkpointing and not cfg.qlora:
         model.gradient_checkpointing_enable()
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
@@ -319,7 +336,7 @@ def run_finetuning(
             if (
                 "visual" in mod_name
                 and "merger" in mod_name
-                and isinstance(mod, torch.nn.Linear)
+                and type(mod).__name__ in ("Linear", "Linear4bit", "Linear8bitLt")
             ):
                 target_modules.append(mod_name)
 
@@ -334,8 +351,9 @@ def run_finetuning(
     model = get_peft_model(model, lora_config)
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in model.parameters())
+    mode_tag = "QLoRA-INT4" if cfg.qlora else "LoRA-BF16"
     print(
-        f"[train] Frozen ViT params: {frozen_vit_params:,} | "
+        f"[train:{mode_tag}] Frozen ViT params: {frozen_vit_params:,} | "
         f"Projector adapted: {cfg.unfreeze_projector} ({projector_params:,} base params) | "
         f"Trainable LoRA params: {trainable_params:,} / {total_params:,} "
         f"({100.0 * trainable_params / max(1, total_params):.2f}%)"
@@ -365,6 +383,7 @@ def run_finetuning(
         gradient_accumulation_steps=cfg.gradient_accumulation_steps,
         learning_rate=cfg.learning_rate,
         lr_scheduler_type=cfg.lr_scheduler_type,
+        optim="paged_adamw_8bit" if cfg.qlora else "adamw_torch",
         bf16=True,
         fp16=False,
         gradient_checkpointing=cfg.gradient_checkpointing,
@@ -399,20 +418,29 @@ def run_finetuning(
     train_result = trainer.train(resume_from_checkpoint=resume_arg)
     train_metrics = dict(train_result.metrics)
 
-    # Save LoRA adapter first for crash safety
+    # Save adapter (always kept unmerged in BF16 for QLoRA inference!)
     lora_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(lora_dir))
     processor.save_pretrained(str(lora_dir))
 
-    # Merge LoRA weights into full-precision BF16 checkpoint for evaluation & INT4 quantization
-    print(f"[train] Merging LoRA adapter into BF16 model at {merged_dir}...")
-    merged_model = model.merge_and_unload()
-    merged_dir.mkdir(parents=True, exist_ok=True)
-    merged_model.save_pretrained(str(merged_dir), safe_serialization=True)
-    processor.save_pretrained(str(merged_dir))
+    merged_out_str: Optional[str] = None
+    if not cfg.qlora:
+        # Merge BF16 LoRA weights into full-precision BF16 checkpoint for evaluation & PTQ
+        print(f"[train] Merging LoRA adapter into BF16 model at {merged_dir}...")
+        merged_model = model.merge_and_unload()
+        merged_dir.mkdir(parents=True, exist_ok=True)
+        merged_model.save_pretrained(str(merged_dir), safe_serialization=True)
+        processor.save_pretrained(str(merged_dir))
+        merged_out_str = merged_dir.resolve().as_posix()
+    else:
+        print(
+            f"[train:QLoRA-INT4] Saved quantization-aware BF16 LoRA adapter to {lora_dir} "
+            "(kept unmerged on top of 4-bit NF4 base to avoid Merge-then-PTQ erasure)."
+        )
 
     summary = {
         "dry_run": False,
+        "qlora": cfg.qlora,
         "data_dir": resolved_data_dir.resolve().as_posix(),
         "num_train_clips": len(train_records),
         "num_val_clips": len(val_records),
@@ -421,10 +449,10 @@ def run_finetuning(
         "total_params": total_params,
         "train_metrics": train_metrics,
         "lora_adapter_dir": lora_dir.resolve().as_posix(),
-        "merged_bf16_dir": merged_dir.resolve().as_posix(),
+        "merged_bf16_dir": merged_out_str,
         "config": asdict(cfg),
     }
-    (output_dir / "training_summary.json").write_text(
+    summary_file.write_text(
         json.dumps(summary, indent=2),
         encoding="utf-8",
     )
@@ -464,6 +492,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Also freeze visual.merger projector (default adapts merger via LoRA while keeping ViT blocks frozen).",
     )
     parser.add_argument(
+        "--qlora",
+        action="store_true",
+        help="Train quantization-aware QLoRA directly on 4-bit NF4 base weights (saves unmerged qlora_adapter/).",
+    )
+    parser.add_argument(
         "--resume-from-checkpoint",
         type=str,
         default=None,
@@ -492,6 +525,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
         unfreeze_projector=not args.freeze_projector,
+        qlora=args.qlora,
         num_train_epochs=args.epochs,
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,

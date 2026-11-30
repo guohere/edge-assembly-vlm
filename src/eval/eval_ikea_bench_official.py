@@ -309,6 +309,7 @@ def compute_leaderboard_scores(results: Sequence[Dict[str, Any]]) -> Dict[str, A
 def format_official_leaderboard_markdown(
     model_rows: Sequence[Dict[str, Any]],
     include_reference: bool = True,
+    sample_counts_note: Optional[str] = None,
 ) -> str:
     """Format official IKEA-Bench leaderboard table (`Model | Params | T1..D2 | Avg`)."""
     lines = [
@@ -323,12 +324,18 @@ def format_official_leaderboard_markdown(
         return f"{float(val):.1f}" if val is not None else "—"
 
     for r in rows:
+        avg_str = _fmt(r.get("Avg"))
+        # Bold Avg only for full 1,623-question official rows (avoid over-claiming on small slices)
+        avg_cell = f"**{avg_str}**" if "test_videos" not in str(r.get("model", "")) else avg_str
         lines.append(
             f"| {r['model']} | {r.get('params', '4B')} | "
             f"{_fmt(r.get('T1'))} | {_fmt(r.get('T2'))} | {_fmt(r.get('T3'))} | "
             f"{_fmt(r.get('T4'))} | {_fmt(r.get('D1'))} | {_fmt(r.get('D2'))} | "
-            f"**{_fmt(r.get('Avg'))}** |"
+            f"{avg_cell} |"
         )
+    if sample_counts_note:
+        lines.append("")
+        lines.append(f"*{sample_counts_note}*")
     return "\n".join(lines) + "\n"
 
 
@@ -340,9 +347,16 @@ def _evaluate_questions_gpu(
     out_jsonl: Path,
     max_pixels: int,
     max_new_tokens: int = 32,
+    adapter_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Run crash-resilient GPU evaluation on IKEA-Bench `qa_benchmark.json`."""
     import torch
+
+    try:
+        import ikea_bench.prompts  # type: ignore  # noqa: F401
+        print("[ikea-bench] Using upstream `ikea_bench.prompts` & `ikea_bench.utils` for official parity.")
+    except Exception:
+        print("[ikea-bench] Using built-in multi-image prompt builder (upstream `ikea_bench` not on PYTHONPATH).")
 
     cached_by_id: Dict[str, Dict[str, Any]] = {}
     if out_jsonl.exists():
@@ -366,6 +380,7 @@ def _evaluate_questions_gpu(
         max_pixels=max_pixels,
         attn_implementation="sdpa",
         padding_side="left",
+        adapter_path=adapter_path,
     )
     model.eval()
 
@@ -518,14 +533,16 @@ def run_official_ikea_bench(
     results_dir = output_dir / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     merged_dir = output_dir / "merged_bf16"
+    qlora_adapter_dir = output_dir / "qlora_adapter"
 
     leaderboard_rows: List[Dict[str, Any]] = []
     summary_by_variant: Dict[str, Any] = {}
+    test_slice_counts: Optional[Dict[str, int]] = None
 
     for variant in variants:
-        # Enforce zero-leakage rule: fine-tuned models ONLY evaluate on held-out test videos
+        # Enforce zero-leakage rule: fine-tuned/QLoRA models ONLY evaluate on held-out test videos
         effective_scope = scope
-        if "finetuned" in variant and scope == "full" and test_video_ids:
+        if ("finetuned" in variant or "qlora" in variant) and scope == "full" and test_video_ids:
             print(
                 f"[ikea-bench] Enforcing zero-leakage: restricting `{variant}` to "
                 f"{len(test_video_ids)} held-out test videos."
@@ -552,15 +569,23 @@ def run_official_ikea_bench(
                 for rec in recs:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         else:
+            adapter_arg: Optional[Path] = None
             if variant == "zero_shot_bf16":
                 model_src: str | Path = base_model_id
                 q_mode = "none"
             elif variant == "finetuned_bf16":
                 model_src = merged_dir
                 q_mode = "none"
+            elif variant == "finetuned_int8":
+                model_src = merged_dir
+                q_mode = "int8"
             elif variant == "finetuned_int4":
                 model_src = merged_dir
                 q_mode = "int4"
+            elif variant == "qlora_int4":
+                model_src = base_model_id
+                q_mode = "int4"
+                adapter_arg = qlora_adapter_dir
             else:
                 raise ValueError(f"Unknown variant: {variant}")
 
@@ -571,17 +596,25 @@ def run_official_ikea_bench(
                 data_dir=raw_dir,
                 out_jsonl=out_jsonl,
                 max_pixels=max_pixels,
+                adapter_path=adapter_arg,
             )
 
         scored = compute_leaderboard_scores(recs)
+        if effective_scope == "test_videos":
+            test_slice_counts = scored["counts"]
         display_name = (
             f"Qwen3-VL-4B (`{variant}`, {effective_scope})"
             if effective_scope != "full"
             else f"**Qwen3-VL-4B-Instruct (`{variant}`, official 1623)**"
         )
+        params_tag = (
+            "4B-INT8"
+            if "int8" in variant
+            else ("4B-INT4" if "int4" in variant else "4B")
+        )
         row = {
             "model": display_name,
-            "params": "4B" if "int4" not in variant else "4B-INT4",
+            "params": params_tag,
             **scored["scores"],
             "Avg": scored["Avg"],
         }
@@ -597,6 +630,7 @@ def run_official_ikea_bench(
             ]
             if test_recs:
                 test_scored = compute_leaderboard_scores(test_recs)
+                test_slice_counts = test_scored["counts"]
                 leaderboard_rows.append(
                     {
                         "model": f"Qwen3-VL-4B (`{variant}`, test_videos)",
@@ -607,7 +641,20 @@ def run_official_ikea_bench(
                 )
                 summary_by_variant[f"{variant}__test_videos_slice"] = test_scored
 
-    md_table = format_official_leaderboard_markdown(leaderboard_rows, include_reference=True)
+    counts_note: Optional[str] = None
+    if test_slice_counts:
+        parts = [f"{col}: n={test_slice_counts[col]}" for col in LEADERBOARD_COLUMNS if test_slice_counts.get(col)]
+        counts_note = (
+            "Note: Held-out `test_videos` slice counts ("
+            + ", ".join(parts)
+            + "); small-sample columns (e.g., D1) carry wide 95% confidence intervals (~±21% at n=16)."
+        )
+
+    md_table = format_official_leaderboard_markdown(
+        leaderboard_rows,
+        include_reference=True,
+        sample_counts_note=counts_note,
+    )
     md_path = results_dir / "ikea_bench_leaderboard.md"
     md_path.write_text(md_table, encoding="utf-8")
 
