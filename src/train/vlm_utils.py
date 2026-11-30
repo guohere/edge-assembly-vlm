@@ -133,15 +133,23 @@ def load_qwen3_vl_model_and_processor(
         "attn_implementation": attn_implementation,
     }
 
+    # Mixed-precision edge quantization: keep lightweight ViT + multimodal projector + lm_head
+    # in BF16 to prevent visual outlier collapse while quantizing the 4B LLM backbone.
+    vlm_skip_modules = ["visual", "merger", "lm_head"]
+
     if quantization == "int4":
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.bfloat16,
             bnb_4bit_use_double_quant=True,
+            llm_int8_skip_modules=vlm_skip_modules,
         )
     elif quantization == "int8":
-        kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_8bit=True,
+            llm_int8_skip_modules=vlm_skip_modules,
+        )
     elif quantization == "none":
         kwargs["torch_dtype"] = torch.bfloat16
     else:

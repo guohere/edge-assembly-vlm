@@ -267,6 +267,7 @@ def run_quantize_and_bench(
         "bnb_4bit_quant_type": "nf4",
         "bnb_4bit_compute_dtype": "bfloat16",
         "bnb_4bit_use_double_quant": True,
+        "llm_int8_skip_modules": ["visual", "merger", "lm_head"],
         "attn_implementation": "sdpa",
         "max_pixels": max_pixels,
         "use_compile": use_compile,
