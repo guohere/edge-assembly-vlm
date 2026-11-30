@@ -249,6 +249,21 @@ def run_finetuning(
         return summary
 
     # Full GPU fine-tuning path (Colab Pro L4 / A100)
+    if (merged_dir / "config.json").exists() and resume_from_checkpoint == "auto":
+        print(f"[train] Merged BF16 model already exists at {merged_dir}; skipping re-training.")
+        existing_summary_path = output_dir / "training_summary.json"
+        if existing_summary_path.exists():
+            return json.loads(existing_summary_path.read_text(encoding="utf-8"))
+        return {
+            "dry_run": False,
+            "resumed_completed": True,
+            "data_dir": resolved_data_dir.resolve().as_posix(),
+            "num_train_clips": len(train_records),
+            "num_val_clips": len(val_records),
+            "merged_bf16_dir": merged_dir.resolve().as_posix(),
+            "config": asdict(cfg),
+        }
+
     import torch
     from peft import LoraConfig, get_peft_model
     from transformers import Trainer, TrainingArguments
@@ -298,6 +313,18 @@ def run_finetuning(
     val_ds = AssemblyClipDataset(val_records, max_pixels=cfg.max_pixels) if val_records else None
     collator = Qwen3VLMultiFrameCollator(processor=processor, max_pixels=cfg.max_pixels)
 
+    import inspect
+    import math
+
+    ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    eff_batch = max(1, cfg.per_device_train_batch_size * cfg.gradient_accumulation_steps)
+    total_opt_steps = max(1, math.ceil(len(train_records) / eff_batch) * int(math.ceil(cfg.num_train_epochs)))
+    warmup_kwargs: Dict[str, Any] = (
+        {"warmup_ratio": cfg.warmup_ratio}
+        if "warmup_ratio" in ta_params
+        else {"warmup_steps": max(1, int(round(total_opt_steps * cfg.warmup_ratio)))}
+    )
+
     training_args = TrainingArguments(
         output_dir=str(checkpoints_dir),
         num_train_epochs=cfg.num_train_epochs,
@@ -306,7 +333,6 @@ def run_finetuning(
         gradient_accumulation_steps=cfg.gradient_accumulation_steps,
         learning_rate=cfg.learning_rate,
         lr_scheduler_type=cfg.lr_scheduler_type,
-        warmup_ratio=cfg.warmup_ratio,
         bf16=True,
         fp16=False,
         gradient_checkpointing=cfg.gradient_checkpointing,
@@ -319,6 +345,7 @@ def run_finetuning(
         dataloader_pin_memory=True,
         seed=cfg.seed,
         report_to="none",
+        **warmup_kwargs,
     )
 
     trainer = Trainer(
