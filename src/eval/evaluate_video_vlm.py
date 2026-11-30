@@ -211,9 +211,27 @@ def _evaluate_variant_gpu(
     clips: Sequence[Dict[str, Any]],
     max_pixels: int,
     max_new_tokens: int,
+    pred_path: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Run real Qwen3-VL GPU inference over all evaluation clips."""
+    """Run real Qwen3-VL GPU inference with clip-by-clip crash-resilient resume."""
     import torch
+
+    existing_by_id: Dict[str, Dict[str, Any]] = {}
+    if pred_path is not None and pred_path.exists():
+        for rec in load_jsonl(pred_path):
+            if not rec.get("dry_run", False):
+                existing_by_id[str(rec["clip_id"])] = rec
+
+    pending_clips = [c for c in clips if str(c["clip_id"]) not in existing_by_id]
+    if not pending_clips:
+        print(f"[eval] {variant_name}: all {len(clips)} clips already evaluated — resuming from cache.")
+        return [existing_by_id[str(c["clip_id"])] for c in clips]
+
+    if existing_by_id:
+        print(
+            f"[eval] {variant_name}: resuming ({len(existing_by_id)}/{len(clips)} cached, "
+            f"{len(pending_clips)} remaining)."
+        )
 
     gc.collect()
     torch.cuda.empty_cache()
@@ -226,19 +244,20 @@ def _evaluate_variant_gpu(
     )
     model.eval()
 
-    outputs: List[Dict[str, Any]] = []
-    for clip in clips:
-        gen = generate_clip_prediction(
-            model=model,
-            processor=processor,
-            messages=clip["messages"],
-            max_pixels=max_pixels,
-            max_new_tokens=max_new_tokens,
-        )
-        parsed, valid, err = parse_structured_json(gen["raw_output"])
-        gt = clip["target"]
-        outputs.append(
-            {
+    file_mode = "a" if existing_by_id else "w"
+    fh = pred_path.open(file_mode, encoding="utf-8") if pred_path is not None else None
+    try:
+        for clip in pending_clips:
+            gen = generate_clip_prediction(
+                model=model,
+                processor=processor,
+                messages=clip["messages"],
+                max_pixels=max_pixels,
+                max_new_tokens=max_new_tokens,
+            )
+            parsed, valid, err = parse_structured_json(gen["raw_output"])
+            gt = clip["target"]
+            record = {
                 "clip_id": clip["clip_id"],
                 "video_id": clip["video_id"],
                 "variant": variant_name,
@@ -262,12 +281,18 @@ def _evaluate_variant_gpu(
                 "latency_ms": gen["latency_ms"],
                 "dry_run": False,
             }
-        )
+            existing_by_id[str(clip["clip_id"])] = record
+            if fh is not None:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.flush()
+    finally:
+        if fh is not None:
+            fh.close()
 
     del model, processor
     gc.collect()
     torch.cuda.empty_cache()
-    return outputs
+    return [existing_by_id[str(c["clip_id"])] for c in clips if str(c["clip_id"]) in existing_by_id]
 
 
 def plot_confusion_matrices(
@@ -440,6 +465,7 @@ def run_evaluation(
                 raise ValueError(f"Unknown variant: {variant}")
 
             print(f"[eval] Evaluating {variant} on {len(eval_clips)} clips...")
+            pred_path = results_dir / f"predictions_{variant}.jsonl"
             preds = _evaluate_variant_gpu(
                 variant_name=variant,
                 model_path=model_src,
@@ -447,12 +473,14 @@ def run_evaluation(
                 clips=eval_clips,
                 max_pixels=max_pixels,
                 max_new_tokens=max_new_tokens,
+                pred_path=pred_path,
             )
 
         pred_path = results_dir / f"predictions_{variant}.jsonl"
-        with pred_path.open("w", encoding="utf-8") as fh:
-            for rec in preds:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if dry_run:
+            with pred_path.open("w", encoding="utf-8") as fh:
+                for rec in preds:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
         predictions_by_variant[variant] = preds
         metrics_by_variant[variant] = compute_variant_metrics(preds, lookalike_pairs)
