@@ -133,8 +133,14 @@ def load_qwen3_vl_model_and_processor(
     adapter_path: Optional[str | Path] = None,
 ) -> Tuple[Any, Any]:
     """Load Qwen3-VL in BF16 (default), NF4 INT4, INT8, or QLoRA (NF4 base + BF16 adapter)."""
+    import logging
+    import warnings
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig
+
+    # Silence repetitive bitsandbytes INT8 bf16->fp16 cast warnings
+    warnings.filterwarnings("ignore", message=".*MatMul8bitLt.*")
+    logging.getLogger("bitsandbytes").setLevel(logging.ERROR)
 
     try:
         from transformers import Qwen3VLForConditionalGeneration as VLMClass
@@ -155,9 +161,16 @@ def load_qwen3_vl_model_and_processor(
         "attn_implementation": attn_implementation,
     }
 
-    # Mixed-precision edge quantization: keep lightweight ViT + multimodal projector + lm_head
-    # in BF16 to prevent visual outlier collapse while quantizing the 4B LLM backbone.
-    vlm_skip_modules = ["visual", "merger", "lm_head"]
+    # Mixed-precision edge quantization: keep lightweight ViT (`model.visual`) +
+    # multimodal projector (`merger`) + `lm_head` in BF16 while quantizing the 4B LLM.
+    # NOTE: transformers v5 checks full dotted prefixes (`model.visual`), not just `"visual"`.
+    vlm_skip_modules = [
+        "model.visual",
+        "visual",
+        "model.visual.merger",
+        "merger",
+        "lm_head",
+    ]
 
     if quantization == "int4":
         kwargs["quantization_config"] = BitsAndBytesConfig(

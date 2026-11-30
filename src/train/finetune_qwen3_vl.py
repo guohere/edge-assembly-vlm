@@ -102,7 +102,7 @@ def freeze_vision_encoder(
         parts = name.split(".")
         if "visual" in parts:
             is_projector = any("merger" in p for p in parts)
-            if unfreeze_projector and is_projector:
+            if unfreeze_projector and is_projector and param.is_floating_point():
                 param.requires_grad = True
                 projector_unfrozen += param.numel()
             else:
