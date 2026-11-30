@@ -33,10 +33,17 @@ CANONICAL_STEP_LABELS: Tuple[str, ...] = (
     "attach_leg",
     "install_shelf_or_slat",
     "attach_rail_or_bracket",
-    "install_back_panel",
-    "flip_or_reposition_frame",
-    "unpack_or_inspect_parts",
 )
+
+STEP_LABEL_DEFINITIONS: Dict[str, str] = {
+    "align_panel": "positioning, folding, or aligning a wooden panel/frame onto the assembly",
+    "insert_wooden_dowel": "pressing wooden dowels, pegs, or pins into pre-drilled holes by hand",
+    "fasten_screw": "driving or tightening screws/bolts using a hex key, screwdriver, or wrench",
+    "tighten_cam_lock": "inserting or rotating circular cam-lock fasteners to lock a joint",
+    "attach_leg": "inserting or attaching vertical legs, feet, or upright posts onto the base",
+    "install_shelf_or_slat": "placing horizontal shelves, slats, seat/top boards, or back panels",
+    "attach_rail_or_bracket": "mounting crossbars, rails, brackets, armrests, backrests, or braces",
+}
 
 SYSTEM_PROMPT: str = (
     "You are a shop-floor assembly monitoring assistant inspecting multi-frame "
@@ -55,18 +62,22 @@ def resolve_default_output_dir(local_fallback: str = "./outputs") -> Path:
 
 
 def build_user_instruction(allowed_labels: Optional[Sequence[str]] = None) -> str:
-    """Build the structured JSON instruction appended after timestamped video frames."""
+    """Build the structured JSON instruction with concise class definitions."""
     labels = list(allowed_labels) if allowed_labels else list(CANONICAL_STEP_LABELS)
-    labels_str = ", ".join(labels)
     phases_str = ", ".join(VALID_PHASES)
+    defs_lines = []
+    for lbl in labels:
+        desc = STEP_LABEL_DEFINITIONS.get(lbl)
+        defs_lines.append(f"- {lbl}: {desc}" if desc else f"- {lbl}")
+    defs_block = "\n".join(defs_lines)
     return (
-        "Analyze the 8 sequential workstation frames above and classify the current "
-        "assembly step.\n"
-        f"Allowed step_label values: [{labels_str}].\n"
+        "Analyze the 8 sequential workstation frames above and classify the primary "
+        "assembly step being performed by the worker.\n"
+        f"Allowed step_label options:\n{defs_block}\n"
         f"Allowed phase values: [{phases_str}].\n"
-        "Return ONLY valid JSON with exact keys:\n"
+        "Return ONLY valid JSON with exact keys (keep summary <= 12 words):\n"
         '{"step_label": "<label>", "phase": "<phase>", '
-        '"hands_active": true, "summary": "<one concise sentence>"}'
+        '"hands_active": true, "summary": "<concise <=12 word action>"}'
     )
 
 

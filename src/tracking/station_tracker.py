@@ -326,27 +326,29 @@ def compute_workstation_roi_box(
     detections: Sequence[DetectionBox],
     frame_w: int,
     frame_h: int,
-    padding_ratio: float = 0.18,
-    min_crop_ratio: float = 0.48,
+    padding_ratio: float = 0.14,
+    min_crop_ratio: float = 0.35,
 ) -> Tuple[int, int, int, int]:
-    """Compute a padded Active Workstation ROI box around hands, active parts & worker."""
+    """Compute a padded Active Workstation ROI box focused tightly on hands & active parts."""
     if not detections:
         # Center-biased workbench fallback
-        mx, my = int(frame_w * 0.08), int(frame_h * 0.08)
+        mx, my = int(frame_w * 0.12), int(frame_h * 0.12)
         return clamp_box((mx, my, frame_w - mx, frame_h - my), frame_w, frame_h)
 
-    # Prioritize hands + active parts + lower/middle worker working zone
-    focus_boxes: List[Tuple[float, float, float, float]] = []
+    # Prioritize hands + active moving parts so small fasteners/dowels get high pixel density
+    hand_part_boxes: List[Tuple[float, float, float, float]] = []
     worker_boxes: List[Tuple[float, float, float, float]] = []
     for det in detections:
         if det.label == "worker":
-            # Focus on lower 75% of worker box (torso/arms/hands) to trim ceiling clutter
-            wy1 = det.y1 + 0.20 * (det.y2 - det.y1)
-            worker_boxes.append((float(det.x1), float(wy1), float(det.x2), float(det.y2)))
+            # Focus on middle/lower working torso (hands/arms zone), trimming ceiling & floor
+            wy1 = det.y1 + 0.28 * (det.y2 - det.y1)
+            wy2 = det.y1 + 0.90 * (det.y2 - det.y1)
+            worker_boxes.append((float(det.x1), float(wy1), float(det.x2), float(wy2)))
         else:
-            focus_boxes.append((float(det.x1), float(det.y1), float(det.x2), float(det.y2)))
+            hand_part_boxes.append((float(det.x1), float(det.y1), float(det.x2), float(det.y2)))
 
-    selected = focus_boxes + worker_boxes if focus_boxes else worker_boxes
+    # Use hands + active parts directly when detected; fall back to worker box if none found
+    selected = hand_part_boxes if hand_part_boxes else worker_boxes
     ux1 = min(b[0] for b in selected)
     uy1 = min(b[1] for b in selected)
     ux2 = max(b[2] for b in selected)
@@ -536,7 +538,7 @@ def run_station_tracking(
             records = records[: max(0, remaining_budget)]
             remaining_budget = max(0, remaining_budget - len(records))
 
-        # Resume support: reuse already-tracked clips whose cropped frames still exist
+        # Resume & dedup support: reuse already-tracked crops by `source_clip_id`
         cached_by_id: Dict[str, Dict[str, Any]] = {}
         if out_jsonl.exists():
             for line in out_jsonl.read_text(encoding="utf-8").splitlines():
@@ -546,19 +548,21 @@ def run_station_tracking(
                 if prev_rec.get("tracking_applied") == (not skip_tracking) and all(
                     Path(p).exists() for p in prev_rec.get("frame_paths", [])
                 ):
-                    cached_by_id[str(prev_rec["clip_id"])] = prev_rec
+                    key = str(prev_rec.get("source_clip_id") or prev_rec["clip_id"])
+                    cached_by_id[key] = prev_rec
 
         updated_records: List[Dict[str, Any]] = []
         for rec in records:
             raw_paths = rec.get("raw_frame_paths") or rec["frame_paths"]
-            cached = cached_by_id.get(str(rec["clip_id"]))
+            src_key = str(rec.get("source_clip_id") or rec["clip_id"])
+            cached = cached_by_id.get(src_key)
             if cached is not None:
                 # Reuse existing ROI crops & boxes (fast!), but refresh labels/messages from prepared_data
                 roi_paths = cached["frame_paths"]
                 tracking_meta = cached.get("tracking_boxes", [])
                 mean_area = float(cached.get("roi_area_ratio", 1.0))
             else:
-                clip_dir = tracked_frames_root / split_name / rec["clip_id"]
+                clip_dir = tracked_frames_root / split_name / src_key
                 roi_paths, tracking_meta, mean_area = crop_and_save_clip_roi(
                     frame_paths=raw_paths,
                     clip_crop_dir=clip_dir,
@@ -567,6 +571,11 @@ def run_station_tracking(
                     padding_ratio=padding_ratio,
                     ema_alpha=ema_alpha,
                 )
+                cached_by_id[src_key] = {
+                    "frame_paths": roi_paths,
+                    "tracking_boxes": tracking_meta,
+                    "roi_area_ratio": mean_area,
+                }
             all_area_ratios.append(mean_area)
             total_detections += sum(len(m["detections"]) for m in tracking_meta)
 

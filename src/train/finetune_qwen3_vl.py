@@ -56,12 +56,13 @@ class Qwen3VLLoRAConfig:
     lora_dropout: float = 0.05
     target_modules: Tuple[str, ...] = LORA_TARGET_MODULES
     freeze_vision_tower: bool = True
+    unfreeze_projector: bool = True
     bf16: bool = True
     fp16: bool = False
     gradient_checkpointing: bool = True
     num_train_epochs: float = 3.0
     per_device_train_batch_size: int = 2
-    gradient_accumulation_steps: int = 8
+    gradient_accumulation_steps: int = 4
     learning_rate: float = 2e-4
     lr_scheduler_type: str = "cosine"
     warmup_ratio: float = 0.05
@@ -82,16 +83,31 @@ class Qwen3VLLoRAConfig:
             raise ValueError(f"save_steps must be positive, got {self.save_steps}.")
 
 
-def freeze_vision_encoder(model: Any) -> Tuple[int, int]:
-    """Freeze all Vision Transformer (`visual.*`) parameters and return (frozen, total)."""
+def freeze_vision_encoder(
+    model: Any,
+    unfreeze_projector: bool = True,
+) -> Tuple[int, int, int]:
+    """Freeze Vision Transformer (`visual.*`) blocks, optionally keeping `merger` projector trainable.
+
+    Keeping the ViT blocks frozen honors memory & stability guardrails while
+    unfreezing the lightweight multimodal projector (`merger` / `deepstack_merger_list`)
+    closes the visual-to-language alignment gap documented in IKEA-Bench.
+    """
     frozen = 0
+    projector_unfrozen = 0
     total = 0
     for name, param in model.named_parameters():
         total += param.numel()
-        if "visual" in name.split("."):
-            param.requires_grad = False
-            frozen += param.numel()
-    return frozen, total
+        parts = name.split(".")
+        if "visual" in parts:
+            is_projector = any("merger" in p for p in parts)
+            if unfreeze_projector and is_projector:
+                param.requires_grad = True
+                projector_unfrozen += param.numel()
+            else:
+                param.requires_grad = False
+                frozen += param.numel()
+    return frozen, projector_unfrozen, total
 
 
 def find_latest_checkpoint(checkpoints_dir: Path) -> Optional[Path]:
@@ -283,8 +299,12 @@ def run_finetuning(
     )
 
     frozen_vit_params = 0
+    projector_params = 0
     if cfg.freeze_vision_tower:
-        frozen_vit_params, _ = freeze_vision_encoder(model)
+        frozen_vit_params, projector_params, _ = freeze_vision_encoder(
+            model,
+            unfreeze_projector=cfg.unfreeze_projector,
+        )
 
     model.config.use_cache = False
     if cfg.gradient_checkpointing:
@@ -292,11 +312,22 @@ def run_finetuning(
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
 
+    # Keep ViT encoder blocks strictly frozen; optionally adapt visual.merger projector via LoRA
+    target_modules: List[str] = list(cfg.target_modules)
+    if cfg.unfreeze_projector:
+        for mod_name, mod in model.named_modules():
+            if (
+                "visual" in mod_name
+                and "merger" in mod_name
+                and isinstance(mod, torch.nn.Linear)
+            ):
+                target_modules.append(mod_name)
+
     lora_config = LoraConfig(
         r=cfg.lora_r,
         lora_alpha=cfg.lora_alpha,
         lora_dropout=cfg.lora_dropout,
-        target_modules=list(cfg.target_modules),
+        target_modules=target_modules,
         bias="none",
         task_type="CAUSAL_LM",
     )
@@ -305,6 +336,7 @@ def run_finetuning(
     total_params = sum(p.numel() for p in model.parameters())
     print(
         f"[train] Frozen ViT params: {frozen_vit_params:,} | "
+        f"Projector adapted: {cfg.unfreeze_projector} ({projector_params:,} base params) | "
         f"Trainable LoRA params: {trainable_params:,} / {total_params:,} "
         f"({100.0 * trainable_params / max(1, total_params):.2f}%)"
     )
@@ -419,13 +451,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--max-pixels", type=int, default=DEFAULT_MAX_PIXELS)
     parser.add_argument("--epochs", type=float, default=3.0)
     parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument("--grad-accum", type=int, default=8)
+    parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=2e-4)
     parser.add_argument("--lora-r", type=int, default=16)
     parser.add_argument("--lora-alpha", type=int, default=32)
     parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument("--save-steps", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--freeze-projector",
+        action="store_true",
+        help="Also freeze visual.merger projector (default adapts merger via LoRA while keeping ViT blocks frozen).",
+    )
     parser.add_argument(
         "--resume-from-checkpoint",
         type=str,
@@ -454,6 +491,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
         lora_dropout=args.lora_dropout,
+        unfreeze_projector=not args.freeze_projector,
         num_train_epochs=args.epochs,
         per_device_train_batch_size=args.batch_size,
         gradient_accumulation_steps=args.grad_accum,

@@ -22,6 +22,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src.data.prepare_assembly_data import (
+    balance_train_records,
     build_assembly_dataset,
     generate_synthetic_ikea_dataset,
     infer_canonical_step,
@@ -37,6 +38,13 @@ from src.data.schema import (
     format_qwen3_vl_conversation,
     parse_structured_json,
     validate_qwen3_vl_conversation,
+)
+from src.eval.eval_ikea_bench_official import (
+    compute_leaderboard_scores,
+    extract_official_answer,
+    extract_video_ids_from_question,
+    map_task_to_column,
+    run_official_ikea_bench,
 )
 from src.eval.evaluate_video_vlm import compute_variant_metrics, run_evaluation
 from src.eval.reliability_gate import (
@@ -460,6 +468,55 @@ class TestEndToEndDryRunAndNotebook(unittest.TestCase):
         self.assertEqual(nb["nbformat"], 4)
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
         self.assertEqual(len(code_cells), 6)
+
+    def test_train_class_balancing_and_official_ikea_bench_eval(self) -> None:
+        # 1) Verify class balancing upsamples minority class and preserves source_clip_id
+        imbalanced = [
+            {"clip_id": f"maj_{i}", "target": {"step_label": "fasten_screw"}} for i in range(8)
+        ] + [
+            {"clip_id": f"min_{i}", "target": {"step_label": "insert_wooden_dowel"}} for i in range(2)
+        ]
+        balanced = balance_train_records(imbalanced, seed=42, max_oversample_factor=4)
+        counts = {}
+        for r in balanced:
+            lbl = r["target"]["step_label"]
+            counts[lbl] = counts.get(lbl, 0) + 1
+            self.assertIn("source_clip_id", r)
+        self.assertEqual(counts["fasten_screw"], 8)
+        self.assertEqual(counts["insert_wooden_dowel"], 8)
+
+        # 2) Verify official IKEA-Bench task mapping, answer parsing, video-ID extraction & dry-run
+        self.assertEqual(map_task_to_column("1a"), "T1")
+        self.assertEqual(map_task_to_column("1b"), "T2")
+        self.assertEqual(map_task_to_column("2a"), "T3")
+        self.assertEqual(map_task_to_column("2b"), "T4")
+        self.assertEqual(map_task_to_column("1c"), "D1")
+        self.assertEqual(map_task_to_column("2c"), "D2")
+
+        self.assertEqual(extract_official_answer("The correct option is B.", "1a"), "B")
+        self.assertEqual(extract_official_answer("Yes, the video matches the diagram.", "1b"), "Yes")
+        self.assertEqual(extract_official_answer("Answer: No", "1c"), "No")
+
+        sample_q = {
+            "id": "q1",
+            "video_frames": ["qa_frames/Bench/tjusig/step3/MNGqJ4gXqbA/frame_00_t12.0s.jpg"],
+        }
+        self.assertEqual(extract_video_ids_from_question(sample_q), {"MNGqJ4gXqbA"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "outputs"
+            report = run_official_ikea_bench(
+                output_dir=out_dir,
+                variants=("zero_shot_bf16",),
+                scope="full",
+                dry_run=True,
+            )
+            md_path = Path(report["leaderboard_md_path"])
+            self.assertTrue(md_path.exists())
+            md_text = md_path.read_text(encoding="utf-8")
+            self.assertIn("| Model | Params | T1 | T2 | T3 | T4 | D1 | D2 | Avg |", md_text)
+            self.assertIn("Qwen3-VL-8B (Official)", md_text)
+            self.assertIn("Random baseline", md_text)
 
 
 if __name__ == "__main__":

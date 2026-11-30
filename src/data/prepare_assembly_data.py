@@ -38,7 +38,7 @@ from src.data.schema import (
 DATASET_REPO_ID = "Ryenhails/ikea-bench"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
-# Deterministic keyword rules mapping IKEA assembly action descriptions -> canonical shop-floor actions.
+# Deterministic keyword rules mapping IKEA assembly action descriptions -> 7 balanced shop-floor actions.
 # Ordered from most specific (tools/fasteners/parts) to general structural assembly.
 CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     (
@@ -69,11 +69,6 @@ CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ("dowel", "peg", "wooden pin", "wood pin", "plug", "pin into"),
     ),
     (
-        "install_back_panel",
-        "final_assembly",
-        ("back panel", "backboard", "rear panel", "nail", "hammer", "backing"),
-    ),
-    (
         "attach_leg",
         "subassembly",
         ("leg", "foot", "feet", "caster", "wheel", "vertical post", "posts into", "post into", "base support"),
@@ -81,7 +76,25 @@ CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     (
         "install_shelf_or_slat",
         "final_assembly",
-        ("shelf", "shelves", "slat", "slats", "top board", "seat board", "seat panel", "tabletop", "bench top", "drawer", "rack"),
+        (
+            "shelf",
+            "shelves",
+            "slat",
+            "slats",
+            "top board",
+            "seat board",
+            "seat panel",
+            "tabletop",
+            "bench top",
+            "drawer",
+            "rack",
+            "back panel",
+            "backboard",
+            "rear panel",
+            "nail",
+            "hammer",
+            "backing",
+        ),
     ),
     (
         "attach_rail_or_bracket",
@@ -89,19 +102,25 @@ CANONICAL_STEP_RULES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         ("rail", "bracket", "crossbar", "cross-bar", "cross bar", "stretcher", "bar", "rod", "hinge", "runner", "brace", "backrest", "armrest", "tube"),
     ),
     (
-        "flip_or_reposition_frame",
-        "final_assembly",
-        ("flip", "turn over", "turn upright", "stand upright", "right-side up", "reposition"),
-    ),
-    (
         "align_panel",
         "subassembly",
-        ("panel", "side frame", "side piece", "board", "frame", "align", "position", "place", "attach", "connect", "insert"),
-    ),
-    (
-        "unpack_or_inspect_parts",
-        "preparation",
-        ("unpack", "layout", "lay out", "prepare", "check", "inspect", "sort"),
+        (
+            "panel",
+            "side frame",
+            "side piece",
+            "board",
+            "frame",
+            "align",
+            "position",
+            "place",
+            "attach",
+            "connect",
+            "insert",
+            "flip",
+            "turn over",
+            "reposition",
+            "unpack",
+        ),
     ),
 )
 
@@ -361,11 +380,13 @@ def infer_canonical_step(
 
     summary_src = action_only or desc_clean
     if summary_src:
-        summary = summary_src
-        if len(summary) > 180:
-            summary = summary[:177].rstrip() + "..."
-        if not summary.endswith("."):
-            summary += "."
+        # Keep summary concise (<= 12 words) so SFT loss focuses on step_label discrimination
+        first_sentence = re.split(r"(?<=[.!?])\s+", summary_src, maxsplit=1)[0].strip()
+        words = first_sentence.split()
+        if len(words) > 12:
+            summary = " ".join(words[:12]).rstrip(".,;:") + "."
+        else:
+            summary = first_sentence if first_sentence.endswith(".") else first_sentence + "."
     else:
         human_step = matched_label.replace("_", " ")
         summary = f"Worker performs {human_step} during {product} step {step_num}."
@@ -533,14 +554,20 @@ def discover_segments_from_dataset(dataset_dir: Path) -> List[RawStepSegment]:
     return segments
 
 
-def download_ikea_bench(raw_dir: Path, force_download: bool = False) -> Path:
+def download_ikea_bench(
+    raw_dir: Path,
+    force_download: bool = False,
+    include_manual_imgs: bool = True,
+) -> Path:
     """Download `Ryenhails/ikea-bench` via huggingface_hub.snapshot_download.
 
     Uses a `.download_complete` sentinel so interrupted downloads automatically
-    resume from the last completed file instead of treating partial directories
-    as finished. Restricts patterns to video frames + JSON metadata for speed.
+    resume from the last completed file. Downloads `manual_img/**` too when
+    `include_manual_imgs=True` so official IKEA-Bench T1–T4 / D1–D2 evaluation
+    can run directly on the same local dataset directory.
     """
-    sentinel = raw_dir / ".download_complete"
+    sentinel_name = ".download_complete_full" if include_manual_imgs else ".download_complete"
+    sentinel = raw_dir / sentinel_name
     if sentinel.exists() and not force_download:
         return raw_dir
 
@@ -550,12 +577,16 @@ def download_ikea_bench(raw_dir: Path, force_download: bool = False) -> Path:
     # Disable multi-thousand-line tqdm progress bars that freeze Colab browser tabs
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     raw_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[data] Downloading {DATASET_REPO_ID} (video frames + metadata) quietly...")
+    patterns = ["qa_frames/**", "step_descriptions.json", "qa_benchmark.json"]
+    if include_manual_imgs:
+        patterns.append("manual_img/**")
+
+    print(f"[data] Downloading {DATASET_REPO_ID} quietly (include_manual_imgs={include_manual_imgs})...")
     snapshot_download(
         repo_id=DATASET_REPO_ID,
         repo_type="dataset",
         local_dir=str(raw_dir),
-        allow_patterns=["qa_frames/**", "step_descriptions.json", "qa_benchmark.json"],
+        allow_patterns=patterns,
         max_workers=16,
     )
     sentinel.write_text("ok\n", encoding="utf-8")
@@ -837,6 +868,48 @@ def identify_lookalike_step_pairs(
     return scored_pairs[:top_k]
 
 
+def balance_train_records(
+    train_records: Sequence[Dict[str, Any]],
+    seed: int = 42,
+    max_oversample_factor: int = 4,
+) -> List[Dict[str, Any]]:
+    """Class-balanced oversampling on the TRAIN split only (zero leakage to val/test).
+
+    Upsamples minority classes up to `min(max_class_count, count * max_oversample_factor)`
+    while preserving `source_clip_id` so ROI tracking reuses cached crops on disk.
+    """
+    if len(train_records) < 2:
+        return list(train_records)
+
+    by_label: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for rec in train_records:
+        by_label[rec["target"]["step_label"]].append(rec)
+
+    if len(by_label) < 2:
+        return list(train_records)
+
+    max_count = max(len(v) for v in by_label.values())
+    rng = random.Random(seed)
+    balanced: List[Dict[str, Any]] = []
+
+    for label in sorted(by_label.keys()):
+        group = list(by_label[label])
+        target_count = min(max_count, len(group) * max_oversample_factor)
+        for idx in range(target_count):
+            base_rec = group[idx % len(group)]
+            copy_rec = dict(base_rec)
+            copy_rec["source_clip_id"] = base_rec.get("source_clip_id", base_rec["clip_id"])
+            if idx >= len(group):
+                copy_rec["clip_id"] = f"{copy_rec['source_clip_id']}__os{idx // len(group)}"
+                copy_rec["is_oversampled"] = True
+            else:
+                copy_rec["is_oversampled"] = False
+            balanced.append(copy_rec)
+
+    rng.shuffle(balanced)
+    return balanced
+
+
 def build_assembly_dataset(
     raw_dir: Path,
     output_dir: Path,
@@ -846,6 +919,7 @@ def build_assembly_dataset(
     label_mode: str = "canonical",
     seed: int = 42,
     top_lookalike_pairs: int = 4,
+    balance_train: bool = True,
 ) -> Dict[str, Any]:
     """Build temporal clips, video-ID splits, look-alike tags, and Qwen3-VL JSONL files."""
     segments = discover_segments_from_dataset(raw_dir)
@@ -948,7 +1022,12 @@ def build_assembly_dataset(
             require_assistant=True,
         )
         clip["messages"] = messages
+        clip["source_clip_id"] = clip["clip_id"]
         splits[clip["split"]].append(clip)
+
+    raw_train_count = len(splits["train"])
+    if balance_train and max_samples is None and len(splits["train"]) >= 6:
+        splits["train"] = balance_train_records(splits["train"], seed=seed)
 
     # Persist prepared artifacts
     prepared_dir = output_dir / "prepared_data"
@@ -968,6 +1047,10 @@ def build_assembly_dataset(
     for rec in clips:
         label_counts[rec["target"]["step_label"]] += 1
 
+    train_label_counts: Dict[str, int] = defaultdict(int)
+    for rec in splits["train"]:
+        train_label_counts[rec["target"]["step_label"]] += 1
+
     metadata: Dict[str, Any] = {
         "dataset_repo_id": DATASET_REPO_ID,
         "raw_dir": raw_dir.resolve().as_posix(),
@@ -976,11 +1059,14 @@ def build_assembly_dataset(
         "max_pixels": max_pixels,
         "label_mode": label_mode,
         "seed": seed,
+        "balance_train": bool(balance_train and max_samples is None),
+        "raw_train_clips": raw_train_count,
         "total_clips": len(clips),
         "split_counts": {k: len(v) for k, v in splits.items()},
         "videos_by_split": videos_by_split,
         "label_vocabulary": allowed_labels,
         "observed_label_counts": dict(sorted(label_counts.items())),
+        "train_label_counts": dict(sorted(train_label_counts.items())),
         "lookalike_pairs": lookalike_pairs,
     }
     (prepared_dir / "metadata.json").write_text(
@@ -1037,6 +1123,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Random seed for deterministic video-ID train/val/test split.",
     )
     parser.add_argument(
+        "--no-balance-train",
+        action="store_true",
+        help="Disable class-balanced oversampling on train split.",
+    )
+    parser.add_argument(
+        "--skip-manual-imgs",
+        action="store_true",
+        help="Skip downloading manual_img/ diagrams (only needed for official IKEA-Bench MCQ eval).",
+    )
+    parser.add_argument(
         "--force-download",
         action="store_true",
         help="Force re-download from Hugging Face Hub even if local data exists.",
@@ -1064,7 +1160,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     else:
         raw_dir = Path(args.dataset_dir) if args.dataset_dir else output_dir / "raw_ikea_bench"
         print(f"[data] Ensuring {DATASET_REPO_ID} is available at {raw_dir}...")
-        download_ikea_bench(raw_dir=raw_dir, force_download=args.force_download)
+        download_ikea_bench(
+            raw_dir=raw_dir,
+            force_download=args.force_download,
+            include_manual_imgs=not args.skip_manual_imgs,
+        )
 
     metadata = build_assembly_dataset(
         raw_dir=raw_dir,
@@ -1074,6 +1174,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         max_samples=args.max_samples,
         label_mode=args.label_mode,
         seed=args.seed,
+        balance_train=not args.no_balance_train,
     )
 
     print("[done] Prepared assembly dataset successfully.")
