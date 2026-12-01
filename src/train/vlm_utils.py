@@ -181,6 +181,9 @@ def load_qwen3_vl_model_and_processor(
             llm_int8_skip_modules=vlm_skip_modules,
         )
     elif quantization == "int8":
+        # bitsandbytes LLM.int8() runs natively in float16; passing torch_dtype=float16
+        # prevents 100k+ MatMul8bitLt bf16->fp16 cast warnings & speeds up INT8 inference.
+        kwargs["torch_dtype"] = torch.float16
         kwargs["quantization_config"] = BitsAndBytesConfig(
             load_in_8bit=True,
             llm_int8_skip_modules=vlm_skip_modules,

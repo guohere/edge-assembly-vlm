@@ -54,10 +54,16 @@ Evaluated on **55 held-out test clips** across **14 unseen assembly videos** (7 
 | Random Baseline (7 classes) | 14.3 | 14.3 | 14.3 | — | — | — | — |
 | `zero_shot_bf16` | 29.1 | 21.1 | 27.7 | 100.0 | 8.93 | 2031.1 | 0.49 |
 | `finetuned_bf16` | **43.6** | **40.5** | **46.8** | **100.0** | 8.94 | 2520.9 | 0.40 |
-| `finetuned_int4` *(Merge-then-NF4)* | 27.3 | 26.2 | 29.8 | 100.0 | **3.38** | 3459.8 | 0.29 |
+| `finetuned_int8` *(LLM.int8)* | **41.8** | **38.3** | **44.7** | **100.0** | ~5.0\* | 10398.8\* | ~0.10\* |
+| `finetuned_int4` *(Naive All-NF4)* | 27.3 | 26.2 | 29.8 | 100.0 | **3.38** | 3459.8 | 0.29 |
+
+*\*`finetuned_int8` retained **95.9% of BF16 accuracy** (`41.8%` vs. `43.6%`) and **94.6% of BF16 Macro-F1** (`38.3%` vs. `40.5%`). Initial INT8 latency (`10.4s`) included `bitsandbytes` BF16→FP16 casting overhead (`MatMul8bitLt`), subsequently resolved in `vlm_utils.py` via `torch_dtype=torch.float16` for 8-bit loading.*
 
 - **Fine-Tuning Gain:** Class-balanced LoRA + multimodal projector adaptation lifted Overall Accuracy by **+14.5 pts** (`29.1% → 43.6%`, **3.0× random**), nearly doubled **Macro-F1** (`21.1% → 40.5%`, eliminating majority-class collapse), and boosted **Look-Alike Pair Accuracy** by **+19.1 pts** (`27.7% → 46.8%`) with **100.0% JSON validity**.
-- **Reliability Gate Calibration Finding:** On the collapsed `finetuned_int4` (Merge-then-NF4) model, flagging the lowest-confidence `14.5%` (`8/55` clips) caught `7/8` errors (`87.5%` precision vs. `72.7%` base error rate — `1.20×` random lift, `AURC = 0.698`, selective accuracy `27.3% → 27.7%`), showing that naive post-training 4-bit quantization degrades both accuracy *and* log-prob confidence calibration. The pipeline now supports **8-bit (`finetuned_int8`)** and **quantization-aware 4-bit (`qlora_int4`)** training/benchmarking plus base-rate lift reporting on `finetuned_bf16` and `qlora_int4`.
+- **Reliability Gate Calibration Analysis:**
+  - On **`finetuned_bf16`** (`43.6%` full-coverage accuracy, `54.5%` smoothed base error rate): abstaining on the lowest-confidence `14.5%` (`8/55` clips) improved selective accuracy to **`44.7%`** (`+1.0 pt`, **`AURC = 0.508`** vs. `0.698` on collapsed All-NF4; `4/8` flagged were errors = `50.0%` precision, `0.92×` base error rate).
+  - On **`finetuned_int4`** (Naive All-NF4, `27.3%` accuracy, `72.7%` base error rate): flagging `8/55` clips caught `7/8` errors (`87.5%` precision = `1.20×` base error rate), but selective accuracy remained flat (`27.3% → 27.7%`, `AURC = 0.698`).
+  - *Takeaway:* Raw greedy token log-probabilities on a 4B VLM are overconfident across visually similar shop-floor steps, motivating **temperature scaling / multi-sample entropy / visual-feature OOD gating** in v2.
 
 ### 2. Official `Ryenhails/IKEA-Bench` Leaderboard Evaluation (`T1–T4`, `D1–D2`)
 
@@ -85,10 +91,10 @@ Evaluated strictly following the official [`Ryenhails/IKEA-Bench`](https://githu
 ## Key Engineering Findings & Next Optimization Roadmap
 
 1. **Class Imbalance & Loss Dilution Solved:** Unweighted SFT on 259 imbalanced clips with verbose 45-word summaries initially collapsed to the majority class (`8.7%` Macro-F1). Consolidating to 7 steps, capping summaries to `≤ 12` words, adding class-balanced oversampling on `train`, and adapting `visual.merger` raised Macro-F1 **4.7× (`8.7% → 40.5%`)**.
-2. **Merge-then-NF4 Quantization Pitfall & Edge Tradeoffs:**
-   - Steady-state NF4 INT4 reduced peak inference VRAM by **62.2%** (`8.94 GB → 3.38 GB`, fitting on 8 GB edge GPUs / Jetson Orin Nano).
-   - However, applying zero-calibration post-training 4-bit NF4 *after* merging small BF16 LoRA deltas (`ΔW`) degraded fine-tuned 7-class accuracy (`43.6% → 27.3%`) and flattened selective confidence (`AURC = 0.698`), while `bitsandbytes` on-the-fly dequantization slowed batch-1 decode (`2.52s → 3.46s`).
-   - **Implemented in Code & Next GPU Pass:** Native **4-bit QLoRA training** (`--qlora`, `paged_adamw_8bit`, unmerged BF16 adapter on NF4 base → `qlora_int4`) and **8-bit `LLM.int8()`** (`--include-int8` → `finetuned_int8`) are ready to run in `notebooks/aimetra_vlm_run_on_colab.ipynb`, with **AWQ/Marlin/TensorRT-LLM** fused W4A16 kernels + visual token reduction targeted next for true edge latency speedup.
+2. **Quantization Failure Diagnosis & Edge Tradeoffs (BF16 vs. INT8 vs. NF4 vs. QLoRA):**
+   - **8-bit (`finetuned_int8`) preserves accuracy:** Quantizing the merged LoRA model to 8-bit (`LLM.int8()`) retained **95.9% of BF16 accuracy (`41.8%` vs. `43.6%`)** and **94.6% of Macro-F1 (`38.3%` vs. `40.5%`)**.
+   - **Layer-level diagnosis of the 4-bit (`27.3%`) collapse:** Adding `inspect_quantized_layers()` revealed that in `transformers v5`, `llm_int8_skip_modules=["visual"]` missed Qwen3-VL's nested `model.visual` path — quantizing all **104 ViT + projector layers** to 4-bit NF4 alongside the 252 LLM layers (`3.38 GB`, `-62.2%` VRAM, but `-16.3 pts` accuracy). Updating the skip list to include `"model.visual"` verified exact mixed-precision partitioning (`visual: 104 BF16 / 0 INT4`, `language_model: 1 BF16 (lm_head) / 252 INT4`), and native **4-bit QLoRA training** (`--qlora`, `paged_adamw_8bit`) converged cleanly (`eval_loss: 0.3128 → 0.1715` by Epoch 2).
+   - **Edge Runtime Next Steps (v2 Research):** `bitsandbytes` NF4/INT8 dequantization increases batch-1 latency (`2.52s → 3.46s`); true edge speedup requires **quantization-aware adaptation (QAT/QLoRA)** paired with **fused W4A16 CUDA kernels (AWQ/Marlin/torchao/TensorRT-LLM)** and **visual token reduction**.
 3. **Cross-Depiction Transfer Behavior (Corroborates IKEA-Bench Paper):** Video-only step fine-tuning improved video-grounded 7-class Macro-F1 (`21.1% → 40.5%`), while diagram-to-video tasks (`T1`/`T2`) did not improve — matching the IKEA-Bench CKA finding that schematic line drawings occupy a disjoint visual subspace requiring paired diagram-video contrastive training.
 
 ---
