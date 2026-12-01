@@ -104,7 +104,7 @@ Evaluated strictly following the official [`Ryenhails/IKEA-Bench`](https://githu
 ### Live Shop-Floor Demo (ByteTrack Workstation ROI + Step Telemetry + Confidence Gate)
 ![Annotated Shop-Floor Assembly Demo](assets/factory_demo.gif)
 
-### Confusion Matrix & Production Risk–Coverage Curve
+### 4-Panel Confusion Matrix (`Zero-Shot BF16 | FT-BF16 | FT-INT8 | Naive All-NF4 INT4`) & Production Risk–Coverage Curve
 ![Assembly Step Confusion Matrix](assets/confusion_matrix.png)
 
 ![Production Reliability Gate Risk-Coverage Curve](assets/risk_coverage.png)
